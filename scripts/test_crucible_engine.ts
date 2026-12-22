@@ -1008,6 +1008,69 @@ await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and 
   }
 });
 
+// 22. Anchored /Users/ and /home/ regexes preserve repo-relative /home/ paths and URLs
+await test('handoff regexes preserve src/components/home/* and URLs while catching local abs leaks', async () => {
+  const dir = await createTempRepo('home-anchor');
+  try {
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
+    const sourceXml = [
+      '<session_handoff version="1.0.0" date="2026-12-22">',
+      '  <metadata><repository>home-anchor</repository><base_branch commit="' + live.intake.headSha + '">main</base_branch></metadata>',
+      '  <boot_sequence mandatory="true"><step order="1">See ./home/widget.tsx and https://alchm.kitchen/home/feed and file:///Users/alice/other/tool.ts</step></boot_sequence>',
+      '  <hard_invariants><invariant id="home_paths" mandatory="true">Touch src/components/home/cuisines/* and src/components/home/firstMeal.ts</invariant></hard_invariants>',
+      '  <completed_state do_not_reaudit="true">',
+      '    <track id="t1" name="T1"><item>Archived src/components/home/cuisines/* and src/components/home/firstMeal.ts</item></track>',
+      '    <track id="t2" name="T2"><item>Done 2</item></track>',
+      '    <track id="t3" name="T3"><item>Done 3</item></track>',
+      '    <track id="t4" name="T4"><item>Inline src/components/home/cuisines/* and src/components/home/firstMeal.ts</item></track>',
+      '  </completed_state>',
+      '  <next_horizon_backlog priority_ordered="true">',
+      '    <objective id="HOME-1" priority="P1" order="1" name="Home"><target_files>src/compute.ts</target_files><specification>Check src/components/home/cuisines/* and ./home/widget.tsx and https://alchm.kitchen/home/feed</specification></objective>',
+      '  </next_horizon_backlog>',
+      '  <verification_gates mandatory_before_commit="true"><gate order="1">ok</gate></verification_gates>',
+      '</session_handoff>',
+    ].join('\n');
+    await fs.writeFile(handoffPath, sourceXml, 'utf8');
+
+    const compiled = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: live.intake,
+      baseline: artifact,
+      existingHandoffPath: handoffPath,
+    });
+    const archiveXml = await fs.readFile(path.join(dir, COMPLETED_ARCHIVE_REL_PATH), 'utf8');
+
+    for (const [label, text] of [['inline', compiled], ['archive', archiveXml]] as const) {
+      assert.ok(text.includes('src/components/home/cuisines/*'), `${label} lost src/components/home/cuisines/*`);
+      assert.ok(text.includes('src/components/home/firstMeal.ts'), `${label} lost src/components/home/firstMeal.ts`);
+      assert.ok(!text.includes('src/components~'), `${label} corrupted path to src/components~`);
+    }
+    assert.ok(compiled.includes('./home/widget.tsx'));
+    assert.ok(compiled.includes('https://alchm.kitchen/home/feed'));
+    assert.ok(compiled.includes('~/other/tool.ts'));
+    assert.ok(!compiled.includes('file:///Users/alice/'));
+
+    await fs.writeFile(handoffPath, compiled, 'utf8');
+    const cleanVerify = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(cleanVerify.passed, true, JSON.stringify(cleanVerify.issues));
+    assert.equal(cleanVerify.issues.filter((i) => i.kind === 'STALE_PATH').length, 0);
+
+    // Inject raw /home/runner/work/... and file:///Users/bob/... leaks -> MUST still flag STALE_PATH
+    const leaked = compiled.replace(
+      '<runtime_policy>',
+      '<runtime_policy>/home/runner/work/repo/leak.ts file:///Users/bob/leak.ts ',
+    );
+    await fs.writeFile(handoffPath, leaked, 'utf8');
+    const leakVerify = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(leakVerify.passed, false);
+    assert.ok(leakVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === '/home/runner/work/repo/leak.ts'));
+    assert.ok(leakVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === 'file:///Users/bob/leak.ts'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.passed);
 console.log(`\nSummary: ${results.length - failed.length} / ${results.length} passed.\n`);
 process.exit(failed.length === 0 ? 0 : 1);

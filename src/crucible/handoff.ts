@@ -104,7 +104,7 @@ export function normalizePortableRepoPaths(
   }
 
   // Strip any remaining machine-local /Users/<name>/ or /home/<name>/ absolute prefixes
-  out = out.replace(/(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+\//g, '~/');
+  out = out.replace(/(?<![A-Za-z0-9_./:-])(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+\//g, '~/');
   return out;
 }
 
@@ -1011,8 +1011,8 @@ export async function verifyNextSessionPrompt(
   );
 
   // Always flag stale /Users/GregCastro paths anywhere in the document
-  if (content.includes('/Users/GregCastro')) {
-    const gregMatch = /\/Users\/GregCastro(?:\/[A-Za-z0-9._-]+)*/.exec(content);
+  if (/(?<![A-Za-z0-9_./:-])(?:file:\/\/)?\/Users\/GregCastro/.test(content)) {
+    const gregMatch = /(?<![A-Za-z0-9_./:-])(?:file:\/\/)?\/Users\/GregCastro(?:\/[A-Za-z0-9._-]+)*/.exec(content);
     const gregRef = gregMatch ? gregMatch[0] : '/Users/GregCastro';
     if (!seenPaths.has(gregRef)) {
       seenPaths.add(gregRef);
@@ -1026,7 +1026,7 @@ export async function verifyNextSessionPrompt(
   }
 
   // Flag raw machine-local /Users/ or /home/ paths in newly compiled non-historical inline sections
-  const localAbsPathRe = /(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/g;
+  const localAbsPathRe = /(?<![A-Za-z0-9_./:-])(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/g;
   let pm: RegExpExecArray | null = localAbsPathRe.exec(contentWithoutCompleted);
   while (pm) {
     const candidate = pm[0];
