@@ -3,9 +3,169 @@ import type { Plugin, ViteDevServer } from 'vite';
 import react from '@vitejs/plugin-react';
 import tailwindcss from '@tailwindcss/vite';
 import { exec } from 'child_process';
+import crypto from 'crypto';
 import fs from 'fs/promises';
+import fsSync from 'fs';
+import os from 'os';
 import path from 'path';
 import type { IncomingMessage, ServerResponse } from 'http';
+import { inspectCodebase } from './src/crucible/intake';
+import {
+  DEFAULT_HANDOFF_FILENAME,
+  compileNextSessionPrompt,
+  verifyNextSessionPrompt,
+} from './src/crucible/handoff';
+import {
+  buildBaselineArtifact,
+  captureBaseline,
+  ratchetBaseline,
+  readBaselineArtifact,
+  runLiveScan,
+  verifyAgainstBaseline,
+} from './src/crucible/ratchet';
+import { runCrossCheck } from './src/crucible/crosscheck';
+import { runCrucibleCheck } from './src/crucible/check';
+import { runCrucibleSeal } from './src/crucible/seal';
+import { compileTaskBrief } from './src/crucible/brief';
+import { discoverModelRunners } from './src/crucible/models/registry';
+import { getBoolean, getNumber, getString, getStringArray, isRecord, parseJsonUnknown } from './src/crucible/fsWalk';
+import { resolveCrucibleConfigDir } from './src/crucible/cachePaths';
+import { assertMetadataOnlyPayload } from './src/crucible/cloud';
+import type { RegisteredWorkspace, TelemetryMetadataSnapshot } from './src/crucible/types';
+
+interface PendingDeviceAuth {
+  deviceSessionId: string;
+  userCode: string;
+  clientLabel: string;
+  createdAt: string;
+  expiresAtMs: number;
+  approved: boolean;
+  token: string | null;
+  operatorLabel: string;
+  delivered: boolean;
+}
+
+interface HubStateStore {
+  schemaVersion: 1;
+  tokens: Array<{ token: string; operatorLabel: string; createdAt: string }>;
+  snapshots: Record<string, TelemetryMetadataSnapshot>;
+}
+
+const pendingDeviceSessions = new Map<string, PendingDeviceAuth>();
+
+function getHubStatePath(): string {
+  return path.join(resolveCrucibleConfigDir(), 'hackstation-hub-state.json');
+}
+
+function readHubState(): HubStateStore {
+  const filePath = getHubStatePath();
+  if (!fsSync.existsSync(filePath)) {
+    return { schemaVersion: 1, tokens: [], snapshots: {} };
+  }
+  try {
+    const parsed = parseJsonUnknown(fsSync.readFileSync(filePath, 'utf8'));
+    if (!isRecord(parsed)) return { schemaVersion: 1, tokens: [], snapshots: {} };
+    const tokens: HubStateStore['tokens'] = [];
+    if (Array.isArray(parsed['tokens'])) {
+      for (const t of parsed['tokens']) {
+        if (!isRecord(t)) continue;
+        const tok = getString(t, 'token');
+        const label = getString(t, 'operatorLabel');
+        const createdAt = getString(t, 'createdAt');
+        if (tok && label && createdAt) {
+          tokens.push({ token: tok, operatorLabel: label, createdAt });
+        }
+      }
+    }
+    const snapshots: Record<string, TelemetryMetadataSnapshot> = {};
+    const rawSnaps = parsed['snapshots'];
+    if (isRecord(rawSnaps)) {
+      for (const [key, val] of Object.entries(rawSnaps)) {
+        if (!isRecord(val)) continue;
+        const repoName = getString(val, 'repoName');
+        const branch = getString(val, 'branch');
+        const headSha = getString(val, 'headSha');
+        const sealSha256 = getString(val, 'sealSha256');
+        const syncedAt = getString(val, 'syncedAt');
+        const healthObj = isRecord(val['health']) ? val['health'] : null;
+        const savingsObj = isRecord(val['savings']) ? val['savings'] : null;
+        if (!repoName || !branch || !headSha || !sealSha256 || !syncedAt || !healthObj) continue;
+        snapshots[key] = {
+          repoName,
+          branch,
+          headSha,
+          sealSha256,
+          health: {
+            overall: getNumber(healthObj, 'overall') ?? 0,
+            typeSafety: getNumber(healthObj, 'typeSafety') ?? 0,
+            lintHygiene: getNumber(healthObj, 'lintHygiene') ?? 0,
+            boundarySafety: getNumber(healthObj, 'boundarySafety') ?? 0,
+            architecture: getNumber(healthObj, 'architecture') ?? 0,
+            gitReadiness: getNumber(healthObj, 'gitReadiness') ?? 0,
+          },
+          metrics: {
+            asAnyProduction: 0,
+            asAnyTest: 0,
+            asUnknownAsProduction: 0,
+            asUnknownAsTest: 0,
+            singleAsProduction: 0,
+            singleAsTest: 0,
+            asConstInfo: 0,
+            nonNullBangProduction: 0,
+            nonNullBangTest: 0,
+            wireJsonCastsProduction: 0,
+            wireJsonCastsTest: 0,
+            jsonParseCastsProduction: 0,
+            jsonParseCastsTest: 0,
+            unvalidatedRequestBodies: 0,
+            deadModules: 0,
+            untrackedSourceFiles: 0,
+            migrationCollisions: 0,
+            tscErrors: 0,
+            tscErrorsByCode: {},
+            eslintErrors: 0,
+            eslintWarnings: 0,
+            eslintByRule: {},
+          },
+          zeroGates: getStringArray(val, 'zeroGates'),
+          savings: {
+            totalSessions: savingsObj ? (getNumber(savingsObj, 'totalSessions') ?? 0) : 0,
+            receiptHits: savingsObj ? (getNumber(savingsObj, 'receiptHits') ?? 0) : 0,
+            estimatedTokensSaved: savingsObj ? (getNumber(savingsObj, 'estimatedTokensSaved') ?? 0) : 0,
+            wallTimeSavedMs: savingsObj ? (getNumber(savingsObj, 'wallTimeSavedMs') ?? 0) : 0,
+          },
+          syncedAt,
+        };
+      }
+    }
+    return { schemaVersion: 1, tokens, snapshots };
+  } catch {
+    return { schemaVersion: 1, tokens: [], snapshots: {} };
+  }
+}
+
+function writeHubState(state: HubStateStore): void {
+  const filePath = getHubStatePath();
+  fsSync.mkdirSync(path.dirname(filePath), { recursive: true, mode: 0o700 });
+  fsSync.writeFileSync(filePath, `${JSON.stringify(state, null, 2)}\n`, {
+    encoding: 'utf8',
+    mode: 0o600,
+  });
+}
+
+function pruneExpiredDeviceSessions(): void {
+  const now = Date.now();
+  for (const [id, session] of pendingDeviceSessions.entries()) {
+    if (session.expiresAtMs <= now || session.delivered) {
+      pendingDeviceSessions.delete(id);
+    }
+  }
+}
+
+function generateUserCode(): string {
+  const raw = crypto.randomBytes(4).toString('hex').toUpperCase();
+  return `ALCH-${raw.slice(0, 4)}-${raw.slice(4, 8)}`;
+}
 
 // Whitelisted command prefixes for Solana Mission Control
 const ALLOWED_COMMAND_PREFIXES = [
@@ -17,6 +177,7 @@ const ALLOWED_COMMAND_PREFIXES = [
   'bun scripts/',
   'bun bin/alchm.ts',
   'bun run alchm',
+  'alchm crucible',
   'alchm',
   'bun run generate',
   'bun run sync:idl',
@@ -26,8 +187,23 @@ const ALLOWED_COMMAND_PREFIXES = [
 ];
 
 // Strict Cross-Repository Whitelisted Roots
+const PENTACLES_PRIMARY = '/Users/cookingwithcastro/Desktop/Spacetimedbhackathon/Pentacles';
+const PENTACLES_FALLBACK = path.resolve(os.homedir(), 'Pentacles');
+const PENTACLES_PATH = fsSync.existsSync(PENTACLES_PRIMARY) ? PENTACLES_PRIMARY : PENTACLES_FALLBACK;
+
+const BUILTIN_WORKSPACES: Array<{ name: string; path: string }> = [
+  { name: 'AlchmHackStation', path: path.resolve(process.cwd()) },
+  { name: 'WhatToEatNext-master', path: '/Users/cookingwithcastro/Desktop/WhatToEatNext-master' },
+  { name: 'AlchmAgentsSolana', path: '/Users/cookingwithcastro/Desktop/AlchmAgentsSolana' },
+  { name: 'Pentacles', path: PENTACLES_PATH },
+];
+
 const ALLOWED_PROJECT_ROOTS = [
   path.resolve(process.cwd()), // AlchmHackStation
+  '/Users/cookingwithcastro/Desktop/WhatToEatNext-master',
+  '/Users/cookingwithcastro/Desktop/AlchmAgentsSolana',
+  PENTACLES_PRIMARY,
+  path.resolve(os.homedir(), 'alchm-work'),
   path.resolve(process.cwd(), '../AlchmAgentsSolana/target/idl'), // ASOL compiled IDLs (relative)
   path.resolve(process.cwd(), '../Spacetimedbhackathon/Pentacles'), // Pentacles client & engine (relative)
   path.resolve(process.env.HOME || '', 'ASOL/alchm-agents-solana/target/idl'), // ASOL target/idl (local)
@@ -35,11 +211,78 @@ const ALLOWED_PROJECT_ROOTS = [
   path.resolve(process.env.HOME || '', 'Pentacles'), // Pentacles repo root (local)
 ];
 
+function loadRegisteredWorkspaceRoots(): RegisteredWorkspace[] {
+  const result: RegisteredWorkspace[] = BUILTIN_WORKSPACES.map((w) => ({
+    name: w.name,
+    path: path.resolve(w.path),
+    exists: fsSync.existsSync(w.path),
+    source: 'builtin',
+  }));
+  const registryPath = path.resolve(process.cwd(), '.alchm', 'workspaces.json');
+  try {
+    if (fsSync.existsSync(registryPath)) {
+      const parsed = parseJsonUnknown(fsSync.readFileSync(registryPath, 'utf8'));
+      if (Array.isArray(parsed)) {
+        for (const item of parsed) {
+          if (!isRecord(item)) continue;
+          const wsPath = getString(item, 'path');
+          if (!wsPath) continue;
+          const resolved = path.resolve(wsPath);
+          if (result.some((r) => r.path === resolved)) continue;
+          result.push({
+            name: getString(item, 'name') ?? path.basename(resolved),
+            path: resolved,
+            exists: fsSync.existsSync(resolved),
+            source: 'registered',
+          });
+        }
+      }
+    }
+  } catch {
+    // Ignore malformed .alchm/workspaces.json
+  }
+  return result;
+}
+
 function isPathWhitelisted(targetPath: string): boolean {
   const resolved = path.resolve(targetPath);
-  return ALLOWED_PROJECT_ROOTS.some(
+  const dynamicRoots = loadRegisteredWorkspaceRoots().map((r) => r.path);
+  const allRoots = [...ALLOWED_PROJECT_ROOTS, ...dynamicRoots];
+  return allRoots.some(
     (allowedRoot) => resolved === allowedRoot || resolved.startsWith(allowedRoot + path.sep)
   );
+}
+
+function readJsonBody(req: IncomingMessage): Promise<Record<string, unknown>> {
+  return new Promise((resolve, reject) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => {
+      body += chunk.toString();
+      if (body.length > 2 * 1024 * 1024) {
+        reject(new Error('Request body too large'));
+      }
+    });
+    req.on('end', () => {
+      if (!body.trim()) {
+        resolve({});
+        return;
+      }
+      try {
+        const parsed = parseJsonUnknown(body);
+        resolve(isRecord(parsed) ? parsed : {});
+      } catch (err) {
+        reject(err instanceof Error ? err : new Error('Invalid JSON payload'));
+      }
+    });
+    req.on('error', (err) => reject(err));
+  });
+}
+
+function sendJson(res: ServerResponse, status: number, payload: unknown): void {
+  res.statusCode = status;
+  res.setHeader('Content-Type', 'application/json');
+  res.setHeader('Cache-Control', 'no-store');
+  res.end(JSON.stringify(payload));
 }
 
 function isCommandWhitelisted(cmd: string): boolean {
@@ -225,10 +468,10 @@ const alchmBackendPlugin = (): Plugin => ({
                 welcomeEmail: true,
                 results,
               }));
-            } catch (err: any) {
+            } catch (err: unknown) {
               res.statusCode = 500;
               res.setHeader('Content-Type', 'application/json');
-              res.end(JSON.stringify({ ok: false, message: err?.message || 'Server error' }));
+              res.end(JSON.stringify({ ok: false, message: err instanceof Error ? err.message : 'Server error' }));
             }
           });
           return;
@@ -488,14 +731,15 @@ const alchmBackendPlugin = (): Plugin => ({
           const controller = new AbortController();
           const timeout = setTimeout(() => controller.abort(), 3500);
 
-          let liveData: any = null;
+          let liveData: Record<string, unknown> | null = null;
           try {
             const liveRes = await fetch('https://alchm.kitchen/api/economy/price-index', {
               headers: { 'Accept': 'application/json', 'User-Agent': 'AlchmHackStation/1.0' },
               signal: controller.signal,
             });
             if (liveRes.ok) {
-              liveData = await liveRes.json();
+              const parsed = parseJsonUnknown(await liveRes.text());
+              if (isRecord(parsed)) liveData = parsed;
             }
           } catch {
             // Fallback to secondary production mirror
@@ -505,7 +749,8 @@ const alchmBackendPlugin = (): Plugin => ({
                 signal: controller.signal,
               });
               if (secondaryRes.ok) {
-                liveData = await secondaryRes.json();
+                const parsed = parseJsonUnknown(await secondaryRes.text());
+                if (isRecord(parsed)) liveData = parsed;
               }
             } catch {
               // fallback handled below
@@ -514,7 +759,7 @@ const alchmBackendPlugin = (): Plugin => ({
             clearTimeout(timeout);
           }
 
-          if (liveData && liveData.success) {
+          if (liveData && liveData['success'] === true) {
             res.statusCode = 200;
             res.setHeader('Content-Type', 'application/json');
             res.setHeader('X-ESMS-Price-Authority', 'alchm.kitchen');
@@ -593,10 +838,10 @@ const alchmBackendPlugin = (): Plugin => ({
           res.setHeader('Access-Control-Allow-Origin', '*');
           res.end(JSON.stringify(fallbackSnapshot));
           return;
-        } catch (err: any) {
+        } catch (err: unknown) {
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: err?.message || 'Price index proxy error' }));
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Price index proxy error' }));
           return;
         }
       }
@@ -755,10 +1000,408 @@ const alchmBackendPlugin = (): Plugin => ({
             symbolQuery: symbol,
           }));
           return;
-        } catch (err: any) {
+        } catch (err: unknown) {
           res.statusCode = 500;
           res.setHeader('Content-Type', 'application/json');
-          res.end(JSON.stringify({ error: err?.message || 'Arweave metadata resolution error' }));
+          res.end(JSON.stringify({ error: err instanceof Error ? err.message : 'Arweave metadata resolution error' }));
+          return;
+        }
+      }
+
+      // 5. Alchm Crucible Hardened Server-Side API (/api/crucible/*)
+      if (req.url?.startsWith('/api/crucible/')) {
+        const parsedUrl = new URL(req.url, 'http://localhost');
+        const endpoint = parsedUrl.pathname;
+
+        const resolveAllowedRepo = (raw?: string | null): string | null => {
+          const candidate = path.resolve(raw && raw.trim() ? raw.trim() : process.cwd());
+          return isPathWhitelisted(candidate) ? candidate : null;
+        };
+
+        try {
+          if (endpoint === '/api/crucible/auth/device/start' && req.method === 'POST') {
+            pruneExpiredDeviceSessions();
+            const body = await readJsonBody(req);
+            const clientLabel = getString(body, 'clientLabel') ?? 'alchm-crucible-cli';
+            const deviceSessionId = crypto.randomBytes(16).toString('hex');
+            const userCode = generateUserCode();
+            const createdAt = new Date().toISOString();
+            const verificationUrl = `http://localhost:5173/?deck=alchm-crucible&device_code=${encodeURIComponent(userCode)}`;
+            pendingDeviceSessions.set(deviceSessionId, {
+              deviceSessionId,
+              userCode,
+              clientLabel,
+              createdAt,
+              expiresAtMs: Date.now() + 5 * 60_000,
+              approved: false,
+              token: null,
+              operatorLabel: 'local-operator',
+              delivered: false,
+            });
+            sendJson(res, 200, { ok: true, deviceSessionId, userCode, verificationUrl, expiresInSec: 300 });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/auth/device/pending' && req.method === 'GET') {
+            pruneExpiredDeviceSessions();
+            const pending = [...pendingDeviceSessions.values()]
+              .filter((s) => !s.approved)
+              .map((s) => ({
+                userCode: s.userCode,
+                createdAt: s.createdAt,
+                clientLabel: s.clientLabel,
+              }));
+            sendJson(res, 200, { ok: true, pending });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/auth/device/approve' && req.method === 'POST') {
+            pruneExpiredDeviceSessions();
+            const body = await readJsonBody(req);
+            const userCode = (getString(body, 'userCode') ?? '').trim().toUpperCase();
+            const operatorLabel = (getString(body, 'operatorLabel') ?? 'local-operator').trim() || 'local-operator';
+            const matched = [...pendingDeviceSessions.values()].find(
+              (s) => s.userCode.toUpperCase() === userCode && !s.approved,
+            );
+            if (!matched) {
+              sendJson(res, 404, { ok: false, error: 'Device code not found or already expired.' });
+              return;
+            }
+            const token = `alchm_${crypto.randomBytes(24).toString('hex')}`;
+            matched.approved = true;
+            matched.token = token;
+            matched.operatorLabel = operatorLabel;
+            const state = readHubState();
+            state.tokens.push({ token, operatorLabel, createdAt: new Date().toISOString() });
+            writeHubState(state);
+            sendJson(res, 200, { ok: true, approved: true, userCode: matched.userCode, operatorLabel });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/auth/device/poll' && req.method === 'POST') {
+            pruneExpiredDeviceSessions();
+            const body = await readJsonBody(req);
+            const deviceSessionId = getString(body, 'deviceSessionId') ?? '';
+            const session = pendingDeviceSessions.get(deviceSessionId);
+            if (!session) {
+              sendJson(res, 200, { ok: true, status: 'expired' });
+              return;
+            }
+            if (!session.approved || !session.token) {
+              sendJson(res, 200, { ok: true, status: 'pending' });
+              return;
+            }
+            const token = session.token;
+            const operatorLabel = session.operatorLabel;
+            session.delivered = true;
+            session.token = null;
+            pendingDeviceSessions.delete(deviceSessionId);
+            sendJson(res, 200, { ok: true, status: 'approved', token, operatorLabel });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/telemetry/sync' && req.method === 'POST') {
+            const authHeader = req.headers.authorization ?? '';
+            const bearer = authHeader.startsWith('Bearer ') ? authHeader.slice('Bearer '.length).trim() : '';
+            const state = readHubState();
+            if (!bearer || !state.tokens.some((t) => t.token === bearer)) {
+              sendJson(res, 401, { ok: false, error: 'Invalid or missing CLI bearer token.' });
+              return;
+            }
+            const body = await readJsonBody(req);
+            if (!assertMetadataOnlyPayload(body)) {
+              sendJson(res, 400, { ok: false, error: 'Payload rejected: metadata-only sync forbids source code or diffs.' });
+              return;
+            }
+            const repoName = getString(body, 'repoName');
+            const branch = getString(body, 'branch') ?? 'unknown';
+            const headSha = getString(body, 'headSha') ?? '00000000';
+            const sealSha256 = getString(body, 'sealSha256') ?? '';
+            const healthRaw = isRecord(body['health']) ? body['health'] : null;
+            const savingsRaw = isRecord(body['savings']) ? body['savings'] : null;
+            if (!repoName || !healthRaw) {
+              sendJson(res, 400, { ok: false, error: 'Missing required repoName or health metadata.' });
+              return;
+            }
+            state.snapshots[repoName] = {
+              repoName,
+              branch,
+              headSha,
+              sealSha256,
+              health: {
+                overall: getNumber(healthRaw, 'overall') ?? 0,
+                typeSafety: getNumber(healthRaw, 'typeSafety') ?? 0,
+                lintHygiene: getNumber(healthRaw, 'lintHygiene') ?? 0,
+                boundarySafety: getNumber(healthRaw, 'boundarySafety') ?? 0,
+                architecture: getNumber(healthRaw, 'architecture') ?? 0,
+                gitReadiness: getNumber(healthRaw, 'gitReadiness') ?? 0,
+              },
+              metrics: {
+                asAnyProduction: 0,
+                asAnyTest: 0,
+                asUnknownAsProduction: 0,
+                asUnknownAsTest: 0,
+                singleAsProduction: 0,
+                singleAsTest: 0,
+                asConstInfo: 0,
+                nonNullBangProduction: 0,
+                nonNullBangTest: 0,
+                wireJsonCastsProduction: 0,
+                wireJsonCastsTest: 0,
+                jsonParseCastsProduction: 0,
+                jsonParseCastsTest: 0,
+                unvalidatedRequestBodies: 0,
+                deadModules: 0,
+                untrackedSourceFiles: 0,
+                migrationCollisions: 0,
+                tscErrors: 0,
+                tscErrorsByCode: {},
+                eslintErrors: 0,
+                eslintWarnings: 0,
+                eslintByRule: {},
+              },
+              zeroGates: getStringArray(body, 'zeroGates'),
+              savings: {
+                totalSessions: savingsRaw ? (getNumber(savingsRaw, 'totalSessions') ?? 0) : 0,
+                receiptHits: savingsRaw ? (getNumber(savingsRaw, 'receiptHits') ?? 0) : 0,
+                estimatedTokensSaved: savingsRaw ? (getNumber(savingsRaw, 'estimatedTokensSaved') ?? 0) : 0,
+                wallTimeSavedMs: savingsRaw ? (getNumber(savingsRaw, 'wallTimeSavedMs') ?? 0) : 0,
+              },
+              syncedAt: getString(body, 'syncedAt') ?? new Date().toISOString(),
+            };
+            writeHubState(state);
+            sendJson(res, 200, { ok: true, repoName, synced: true });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/telemetry' && req.method === 'GET') {
+            pruneExpiredDeviceSessions();
+            const state = readHubState();
+            const snapshots = Object.values(state.snapshots).sort((a, b) =>
+              b.syncedAt.localeCompare(a.syncedAt),
+            );
+            const totals = snapshots.reduce(
+              (acc, snap) => ({
+                reposSynced: acc.reposSynced + 1,
+                totalSessions: acc.totalSessions + snap.savings.totalSessions,
+                receiptHits: acc.receiptHits + snap.savings.receiptHits,
+                estimatedTokensSaved: acc.estimatedTokensSaved + snap.savings.estimatedTokensSaved,
+                wallTimeSavedMs: acc.wallTimeSavedMs + snap.savings.wallTimeSavedMs,
+              }),
+              { reposSynced: 0, totalSessions: 0, receiptHits: 0, estimatedTokensSaved: 0, wallTimeSavedMs: 0 },
+            );
+            const pendingDevices = [...pendingDeviceSessions.values()]
+              .filter((s) => !s.approved)
+              .map((s) => ({
+                userCode: s.userCode,
+                createdAt: s.createdAt,
+                clientLabel: s.clientLabel,
+              }));
+            sendJson(res, 200, {
+              ok: true,
+              linkedDevices: state.tokens.length,
+              totals,
+              snapshots,
+              pendingDevices,
+            });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/workspaces' && req.method === 'GET') {
+            const [workspaces, runners] = await Promise.all([
+              Promise.resolve(loadRegisteredWorkspaceRoots()),
+              discoverModelRunners(),
+            ]);
+            sendJson(res, 200, { ok: true, workspaces, runners });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/intake' && req.method === 'GET') {
+            const repoPath = resolveAllowedRepo(parsedUrl.searchParams.get('repo'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const cleanPorts = parsedUrl.searchParams.get('cleanPorts') === 'true';
+            const intake = await inspectCodebase(repoPath, { cleanPorts });
+            sendJson(res, 200, { ok: true, intake });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/baseline' && req.method === 'GET') {
+            const repoPath = resolveAllowedRepo(parsedUrl.searchParams.get('repo'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const skipToolchain = parsedUrl.searchParams.get('skipToolchain') === 'true';
+            const committed = await readBaselineArtifact(repoPath);
+            if (committed && parsedUrl.searchParams.get('live') !== 'true') {
+              sendJson(res, 200, { ok: true, source: 'committed', baseline: committed });
+              return;
+            }
+            const live = await runLiveScan(repoPath, { skipToolchain });
+            const candidate = buildBaselineArtifact(live);
+            sendJson(res, 200, { ok: true, source: 'live', baseline: candidate, live });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/check' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const repoPath = resolveAllowedRepo(getString(body, 'repoPath'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const report = await runCrucibleCheck(repoPath, {
+              baseRef: getString(body, 'baseRef') ?? undefined,
+              noCache: getBoolean(body, 'noCache') ?? false,
+            });
+            sendJson(res, 200, { ok: true, ...report });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/seal' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const repoPath = resolveAllowedRepo(getString(body, 'repoPath'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const report = await runCrucibleSeal(repoPath, {
+              baseRef: getString(body, 'baseRef') ?? undefined,
+              skipToolchain: getBoolean(body, 'skipToolchain') ?? false,
+              noCache: getBoolean(body, 'noCache') ?? false,
+              init: getBoolean(body, 'init') ?? false,
+            });
+            sendJson(res, 200, { ok: true, ...report });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/brief' && req.method === 'GET') {
+            const repoPath = resolveAllowedRepo(parsedUrl.searchParams.get('repo'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const taskId = parsedUrl.searchParams.get('task') ?? undefined;
+            const brief = await compileTaskBrief(repoPath, { taskId });
+            sendJson(res, 200, { ok: true, ...brief });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/verify' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const repoPath = resolveAllowedRepo(getString(body, 'repoPath'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const report = await verifyAgainstBaseline(repoPath, {
+              baseRef: getString(body, 'baseRef') ?? undefined,
+              skipToolchain: getBoolean(body, 'skipToolchain') ?? false,
+              checkHandoff: getBoolean(body, 'checkHandoff') ?? true,
+            });
+            sendJson(res, 200, { ok: true, ...report });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/ratchet' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const repoPath = resolveAllowedRepo(getString(body, 'repoPath'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const init = getBoolean(body, 'init') ?? false;
+            const result = await ratchetBaseline(repoPath, {
+              baseRef: getString(body, 'baseRef') ?? undefined,
+              skipToolchain: getBoolean(body, 'skipToolchain') ?? false,
+              init,
+            });
+            sendJson(res, 200, { ok: true, ...result });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/handoff' && req.method === 'GET') {
+            const repoPath = resolveAllowedRepo(parsedUrl.searchParams.get('repo'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const handoffPath = path.join(repoPath, DEFAULT_HANDOFF_FILENAME);
+            let content = '';
+            try {
+              content = await fs.readFile(handoffPath, 'utf8');
+            } catch {
+              content = '';
+            }
+            const verify = await verifyNextSessionPrompt(repoPath, handoffPath);
+            sendJson(res, 200, { ok: true, content, verify });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/handoff' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const repoPath = resolveAllowedRepo(getString(body, 'repoPath'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const handoffPath = path.join(repoPath, DEFAULT_HANDOFF_FILENAME);
+            let baseline = await readBaselineArtifact(repoPath);
+            let intake = await inspectCodebase(repoPath);
+            if (!baseline) {
+              const captured = await captureBaseline(repoPath, {
+                skipToolchain: getBoolean(body, 'skipToolchain') ?? false,
+                force: true,
+              });
+              baseline = captured.artifact;
+              intake = captured.live.intake;
+            }
+            const content = await compileNextSessionPrompt({
+              repoPath,
+              intake,
+              baseline,
+              existingHandoffPath: handoffPath,
+            });
+            await fs.writeFile(handoffPath, content, 'utf8');
+            const verify = await verifyNextSessionPrompt(repoPath, handoffPath, baseline);
+            sendJson(res, 200, { ok: true, content, verify });
+            return;
+          }
+
+          if (endpoint === '/api/crucible/crosscheck' && req.method === 'POST') {
+            const body = await readJsonBody(req);
+            const repoPath = resolveAllowedRepo(getString(body, 'repoPath'));
+            if (!repoPath) {
+              sendJson(res, 403, { ok: false, error: 'Repository path outside Crucible allowlist.' });
+              return;
+            }
+            const modeRaw = getString(body, 'mode');
+            const mode: 'review' | 'plan' = modeRaw === 'plan' ? 'plan' : 'review';
+            const modelsList = getStringArray(body, 'models');
+            const artifact = await runCrossCheck({
+              repoPath,
+              mode,
+              baseRef: getString(body, 'baseRef') ?? undefined,
+              builderModelId: getString(body, 'builderModelId') ?? undefined,
+              requestedModels: modelsList.length > 0 ? modelsList : undefined,
+              allowSelfReview: getBoolean(body, 'allowSelfReview') ?? false,
+              applyRatchet: getBoolean(body, 'applyRatchet') ?? false,
+              skipToolchain: getBoolean(body, 'skipToolchain') ?? false,
+            });
+            sendJson(res, 200, { ok: true, artifact });
+            return;
+          }
+
+          sendJson(res, 404, { ok: false, error: `Unknown Crucible endpoint: ${endpoint}` });
+          return;
+        } catch (err: unknown) {
+          sendJson(res, 500, {
+            ok: false,
+            error: err instanceof Error ? err.message : 'Crucible server error',
+          });
           return;
         }
       }

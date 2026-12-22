@@ -1,6 +1,6 @@
-type AuthState = 'healthy' | 'expired' | 'unavailable' | 'error' | 'manual';
+export type AuthState = 'healthy' | 'expired' | 'unavailable' | 'error' | 'manual';
 
-interface ProbeDefinition {
+export interface ProbeDefinition {
   id: string;
   label: string;
   command: string[] | null;
@@ -10,7 +10,7 @@ interface ProbeDefinition {
   notes: string;
 }
 
-interface ProbeResult {
+export interface ProbeResult {
   id: string;
   label: string;
   state: AuthState;
@@ -19,6 +19,17 @@ interface ProbeResult {
   checkedAt: string;
   loginCommand: string | null;
   message: string;
+}
+
+export interface CliAuthSummary {
+  schemaVersion: number;
+  protocol: string;
+  ecosystem: string;
+  generatedAt: string;
+  healthy: number;
+  attention: number;
+  manual: number;
+  results: ProbeResult[];
 }
 
 const probes: ProbeDefinition[] = [
@@ -87,7 +98,7 @@ const probes: ProbeDefinition[] = [
   },
 ];
 
-const sanitize = (value: string) => value
+export const sanitize = (value: string) => value
   .replace(/(?:sk|key|token|bearer)[-_a-z0-9]{8,}/gi, '[REDACTED]')
   .replace(/[A-Za-z0-9+/=_-]{40,}/g, (match) => {
     // Keep Solana public keys intact for clarity
@@ -106,7 +117,7 @@ async function commandExists(command: string): Promise<boolean> {
   return result.exitCode === 0;
 }
 
-async function runProbe(probe: ProbeDefinition): Promise<ProbeResult> {
+export async function runProbe(probe: ProbeDefinition): Promise<ProbeResult> {
   const checkedAt = new Date().toISOString();
 
   if (probe.envVar) {
@@ -186,17 +197,22 @@ async function runProbe(probe: ProbeDefinition): Promise<ProbeResult> {
   };
 }
 
-const results = await Promise.all(probes.map(runProbe));
-const summary = {
-  schemaVersion: 2,
-  protocol: 'AlchmAgentsSolana',
-  ecosystem: 'Pentacles',
-  generatedAt: new Date().toISOString(),
-  healthy: results.filter((result) => result.state === 'healthy').length,
-  attention: results.filter((result) => !['healthy', 'manual'].includes(result.state)).length,
-  manual: results.filter((result) => result.state === 'manual').length,
-  results,
-};
+export async function discoverCliAuthSummary(): Promise<CliAuthSummary> {
+  const results = await Promise.all(probes.map(runProbe));
+  return {
+    schemaVersion: 2,
+    protocol: 'AlchmAgentsSolana',
+    ecosystem: 'Pentacles',
+    generatedAt: new Date().toISOString(),
+    healthy: results.filter((result) => result.state === 'healthy').length,
+    attention: results.filter((result) => !['healthy', 'manual'].includes(result.state)).length,
+    manual: results.filter((result) => result.state === 'manual').length,
+    results,
+  };
+}
 
-console.log(JSON.stringify(summary, null, 2));
-process.exit(summary.attention > 0 ? 1 : 0);
+if (import.meta.main) {
+  const summary = await discoverCliAuthSummary();
+  console.log(JSON.stringify(summary, null, 2));
+  process.exit(summary.attention > 0 ? 1 : 0);
+}

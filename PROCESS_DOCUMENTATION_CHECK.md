@@ -1,8 +1,8 @@
 # Process Documentation Check: Canonical ESMS Web3 Infrastructure & Devnet Operations
 
 **Document Revision:** 1.0.1  
-**Target Repository:** `AlchmHackStation` (`/Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation`)  
-**Related Repositories:** `AlchmAgentsSolana` (`/Users/GregCastro/ASOL/alchm-agents-solana`), `Pentacles` (`/Users/GregCastro/Pentacles`)  
+**Target Repository:** `AlchmHackStation` (`/Users/cookingwithcastro/Desktop/AlchmHackStation`)  
+**Related Repositories:** `AlchmAgentsSolana` (`/Users/cookingwithcastro/Desktop/AlchmAgentsSolana`), `Pentacles` (`/Users/cookingwithcastro/Pentacles`)  
 **System Profile:** 16GB RAM / Apple Silicon (M1) / macOS 26.6.2 (Darwin arm64) / Bun Runtime (v1.4.0)  
 
 ---
@@ -63,8 +63,8 @@ Every production coin must satisfy these 5 criteria:
 - **Audit Script**: `bun run test:token2022` (4 / 4 MILESTONES PASSED on Solana Devnet).
 
 ### [x] Pillar 5: Real-Time Observability & Visual Telemetry
-- **Live Ticker Ribbon**: [src/components/TokenTickerRibbon.tsx](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/components/TokenTickerRibbon.tsx) mounts real-time USD/SOL pricing, 24h change indicators, and live SVG sparklines across the mission control header.
-- **Orbital Liquidity Graph**: [src/components/TokenLiquidityVisualizer.tsx](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/components/TokenLiquidityVisualizer.tsx) renders the 4-node constellation topology across the 6 trading pools, featuring an interactive lossless swap simulator and extension health matrix.
+- **Live Ticker Ribbon**: [src/components/TokenTickerRibbon.tsx](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/components/TokenTickerRibbon.tsx) mounts real-time USD/SOL pricing, 24h change indicators, and live SVG sparklines across the mission control header.
+- **Orbital Liquidity Graph**: [src/components/TokenLiquidityVisualizer.tsx](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/components/TokenLiquidityVisualizer.tsx) renders the 4-node constellation topology across the 6 trading pools, featuring an interactive lossless swap simulator and extension health matrix.
 
 ---
 
@@ -111,16 +111,16 @@ bun --bun run dev           # Launches Vite server on http://localhost:5173
 
 | File Path | Component Role | Critical Responsibilities |
 |---|---|---|
-| [src/lib/tokenPricingEngine.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/lib/tokenPricingEngine.ts) | Math / Pricing Engine | Computes real-time USD/SOL quotes, 24h deltas, and lossless $10^4$ integer swap quotes. |
-| [src/components/TokenTickerRibbon.tsx](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/components/TokenTickerRibbon.tsx) | Front-End Ticker Bar | Renders dynamic pricing chips, SVG sparklines, and copy-mint buttons across the top header. |
-| [src/components/TokenLiquidityVisualizer.tsx](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/components/TokenLiquidityVisualizer.tsx) | Interactive Topology | Renders orbital constellation liquidity graph, swap simulator, and Token-2022 health matrix. |
-| [src/components/Token2022CommandCenter.tsx](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/components/Token2022CommandCenter.tsx) | Mission Control UI | Primary control center featuring the `amm-router` tab, deployment modal, and live balances. |
-| [src/data/arweaveManifests.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/src/data/arweaveManifests.ts) | Permanent Storage | Canonical JSON metadata manifests with SHA-256 digests and vector SVG paths. |
-| [scripts/test_token2022_security.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/scripts/test_token2022_security.ts) | Test Harness | Validates non-transferable locks, metadata pointers, and permissioned burn rejections. |
-| [scripts/test_lossless_scaling.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/scripts/test_lossless_scaling.ts) | Test Harness | 10,000-swap Monte Carlo simulator validating constant-product invariant monotonicity. |
-| [scripts/test_pricing_wavefunction.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/scripts/test_pricing_wavefunction.ts) | Test Harness | Validates $\Psi_a(t)$ dignity curves and volatility bounds across 1,000 hourly steps. |
-| [scripts/test_amm_bespoke_swap.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/scripts/test_amm_bespoke_swap.ts) | Test Harness | Tests bespoke swap instruction assembly, Ed25519 attestations, and permanent delegate routing. |
-| [scripts/run_all_devnet_tests.ts](file:///Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/scripts/run_all_devnet_tests.ts) | Master Orchestrator | Executes all test suites and outputs the final executive scorecard (5/5 PASSED in 1.61s). |
+| [src/lib/tokenPricingEngine.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/lib/tokenPricingEngine.ts) | Math / Pricing Engine | Computes real-time USD/SOL quotes, 24h deltas, and lossless $10^4$ integer swap quotes. |
+| [src/components/TokenTickerRibbon.tsx](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/components/TokenTickerRibbon.tsx) | Front-End Ticker Bar | Renders dynamic pricing chips, SVG sparklines, and copy-mint buttons across the top header. |
+| [src/components/TokenLiquidityVisualizer.tsx](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/components/TokenLiquidityVisualizer.tsx) | Interactive Topology | Renders orbital constellation liquidity graph, swap simulator, and Token-2022 health matrix. |
+| [src/components/Token2022CommandCenter.tsx](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/components/Token2022CommandCenter.tsx) | Mission Control UI | Primary control center featuring the `amm-router` tab, deployment modal, and live balances. |
+| [src/data/arweaveManifests.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/src/data/arweaveManifests.ts) | Permanent Storage | Canonical JSON metadata manifests with SHA-256 digests and vector SVG paths. |
+| [scripts/test_token2022_security.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/scripts/test_token2022_security.ts) | Test Harness | Validates non-transferable locks, metadata pointers, and permissioned burn rejections. |
+| [scripts/test_lossless_scaling.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/scripts/test_lossless_scaling.ts) | Test Harness | 10,000-swap Monte Carlo simulator validating constant-product invariant monotonicity. |
+| [scripts/test_pricing_wavefunction.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/scripts/test_pricing_wavefunction.ts) | Test Harness | Validates $\Psi_a(t)$ dignity curves and volatility bounds across 1,000 hourly steps. |
+| [scripts/test_amm_bespoke_swap.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/scripts/test_amm_bespoke_swap.ts) | Test Harness | Tests bespoke swap instruction assembly, Ed25519 attestations, and permanent delegate routing. |
+| [scripts/run_all_devnet_tests.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/scripts/run_all_devnet_tests.ts) | Master Orchestrator | Executes all test suites and outputs the final executive scorecard (5/5 PASSED in 1.61s). |
 
 ---
 

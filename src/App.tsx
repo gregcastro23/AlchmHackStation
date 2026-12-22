@@ -27,6 +27,7 @@ import { PlanetaryCockpit } from './components/PlanetaryCockpit';
 import { Token2022CommandCenter } from './components/Token2022CommandCenter';
 import { JingArenaDeck } from './components/JingArenaDeck';
 import { AlchmVessel } from './components/AlchmVessel';
+import { AlchmCrucibleDeck } from './components/AlchmCrucibleDeck';
 import { WorkstationLockOverlay } from './components/WorkstationLockOverlay';
 import { decomposeIdea, LANGUAGE_NAMES, LANGUAGES } from './lib/swarmEngine';
 import { HistoryView } from './components/HistoryView';
@@ -729,6 +730,10 @@ You are running as Claude Code in the terminal workspace. Review the developer c
                   setActiveTab('token2022-hub');
                 }}
               />
+            )}
+
+            {activeTab === 'alchm-crucible' && (
+              <AlchmCrucibleDeck onCommitLog={addLog} />
             )}
 
             {(activeTab === 'token2022-hub' || activeTab === 'web3-hub') && (

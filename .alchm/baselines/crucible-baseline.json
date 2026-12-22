@@ -1,0 +1,61 @@
+{
+  "schemaVersion": 1,
+  "engine": "alchm-crucible",
+  "repoName": "AlchmHackStation",
+  "headSha": "6c4b9582d1173af0d3816ed1925d844f804c0802",
+  "branch": "main",
+  "updatedAt": "2026-12-22T17:34:52.079Z",
+  "sealSha256": "8cb39f844af6d3c19d580497ccde3b10241d9e74c953af3ffb955bd9793f6651",
+  "health": {
+    "overall": 66,
+    "typeSafety": 35,
+    "lintHygiene": 77,
+    "boundarySafety": 59,
+    "architecture": 92,
+    "gitReadiness": 100
+  },
+  "metrics": {
+    "asAnyProduction": 25,
+    "asAnyTest": 8,
+    "asUnknownAsProduction": 3,
+    "asUnknownAsTest": 0,
+    "singleAsProduction": 41,
+    "singleAsTest": 0,
+    "asConstInfo": 28,
+    "nonNullBangProduction": 4,
+    "nonNullBangTest": 1,
+    "wireJsonCastsProduction": 1,
+    "wireJsonCastsTest": 0,
+    "jsonParseCastsProduction": 2,
+    "jsonParseCastsTest": 1,
+    "unvalidatedRequestBodies": 4,
+    "deadModules": 2,
+    "untrackedSourceFiles": 0,
+    "migrationCollisions": 0,
+    "tscErrors": 0,
+    "tscErrorsByCode": {},
+    "eslintErrors": 0,
+    "eslintWarnings": 67,
+    "eslintByRule": {
+      "@typescript-eslint/no-empty-object-type": 10,
+      "@typescript-eslint/no-explicit-any": 33,
+      "@typescript-eslint/no-require-imports": 1,
+      "@typescript-eslint/no-unused-vars": 11,
+      "no-control-regex": 2,
+      "no-useless-assignment": 1,
+      "no-useless-escape": 1,
+      "prefer-const": 3,
+      "react-hooks/purity": 3,
+      "react-hooks/set-state-in-effect": 2
+    }
+  },
+  "zeroGates": [
+    "asUnknownAsTest",
+    "eslintErrors",
+    "migrationCollisions",
+    "singleAsTest",
+    "tscErrors",
+    "untrackedSourceFiles",
+    "wireJsonCastsTest"
+  ]
+}

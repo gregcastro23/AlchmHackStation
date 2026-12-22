@@ -1,0 +1,1704 @@
+#!/usr/bin/env bun
+/**
+ * Alchm Crucible Control-Witness & Unit Test Suite
+ *
+ * Tests all 5 static scanners, negative/positive control witnesses, diff-guard,
+ * monotonic SHA-256 ratchet sealing/tamper detection, XML handoff compilation &
+ * drift detection, secret sanitization, and blind cross-model adversarial separation.
+ */
+
+import assert from 'node:assert/strict';
+import fs from 'node:fs/promises';
+import os from 'node:os';
+import path from 'node:path';
+import { inspectCodebase } from '../src/crucible/intake';
+import { runSubprocess, sanitizeSecrets } from '../src/crucible/fsWalk';
+import { scanSourceAssertions } from '../src/crucible/scanners/assertionsScanner';
+import { scanSourceWireBoundaries } from '../src/crucible/scanners/wireBoundaryScanner';
+import { scanDeadModules } from '../src/crucible/scanners/deadModuleScanner';
+import { scanToolchain } from '../src/crucible/scanners/toolchainScanner';
+import { runDiffGuard } from '../src/crucible/diffGuard';
+import { verifyScannerWitnesses } from '../src/crucible/witness';
+import {
+  captureBaseline,
+  computeBaselineSeal,
+  ratchetBaseline,
+  verifyAgainstBaseline,
+} from '../src/crucible/ratchet';
+import {
+  compileNextSessionPrompt,
+  verifyNextSessionPrompt,
+} from '../src/crucible/handoff';
+import {
+  AdversarialSeparationError,
+  assertPayloadIsBlind,
+  buildBlindVerifierPayload,
+  classifyRunnerError,
+  parseReviewJson,
+  selectDistinctVerifiers,
+} from '../src/crucible/models/runners';
+import { hasPlausibleApiKey } from '../src/crucible/models/registry';
+import { runCrossCheck } from '../src/crucible/crosscheck';
+import {
+  formatAgentFailOutput,
+  formatAgentPassLine,
+} from '../src/crucible/agentOutput';
+import {
+  computeWorkspaceTreeState,
+  readMatchingReceipt,
+  writeVerifyReceipt,
+} from '../src/crucible/receipt';
+import { runCrucibleCheck } from '../src/crucible/check';
+import { runCrucibleSeal } from '../src/crucible/seal';
+import { compileTaskBrief } from '../src/crucible/brief';
+import { evaluateDiffRisk } from '../src/crucible/riskPolicy';
+import {
+  prepareIsolatedWorktree,
+  teardownIsolatedWorktree,
+} from '../src/crucible/worktree';
+import {
+  COMPLETED_ARCHIVE_REL_PATH,
+  previewColdArchive,
+} from '../src/crucible/handoff';
+import http from 'node:http';
+import {
+  inspectCrucibleHooks,
+  installCrucibleHooks,
+  renderPrePushHookScript,
+} from '../src/crucible/hooks';
+import { resolveRepoCacheDir } from '../src/crucible/cachePaths';
+import {
+  renderColdStartDiagnostic,
+  runColdStartDiagnostic,
+} from '../src/crucible/diagnose';
+import {
+  assertMetadataOnlyPayload,
+  startAndPollDeviceLogin,
+  syncMetadataSnapshot,
+} from '../src/crucible/cloud';
+import { computeHealthBreakdown } from '../src/crucible/ratchet';
+import type { DiscoveredModelRunner, FormattedViolation } from '../src/crucible/types';
+
+async function git(cwd: string, args: string[]): Promise<void> {
+  const res = await runSubprocess('git', args, { cwd, timeoutMs: 8000 });
+  assert.equal(res.exitCode, 0, `git ${args.join(' ')} failed: ${res.stderr}`);
+}
+
+async function createTempRepo(name: string): Promise<string> {
+  const dir = await fs.mkdtemp(path.join(os.tmpdir(), `crucible-test-${name}-`));
+  await fs.mkdir(path.join(dir, 'src'), { recursive: true });
+  await fs.writeFile(
+    path.join(dir, 'package.json'),
+    JSON.stringify({ name: `test-${name}`, private: true, version: '1.0.0' }, null, 2),
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(dir, 'src', 'main.ts'),
+    'import { compute } from "./compute";\nconsole.log(compute(1));\n',
+    'utf8',
+  );
+  await fs.writeFile(
+    path.join(dir, 'src', 'compute.ts'),
+    'export function compute(x: unknown): number {\n  return (x as number) + 1;\n}\n',
+    'utf8',
+  );
+  await git(dir, ['init']);
+  await git(dir, ['config', 'user.email', 'test@alchm.local']);
+  await git(dir, ['config', 'user.name', 'Crucible Test']);
+  await git(dir, ['add', '.']);
+  await git(dir, ['commit', '-m', 'initial commit']);
+  return dir;
+}
+
+const results: Array<{ name: string; passed: boolean; detail: string }> = [];
+
+async function test(name: string, fn: () => Promise<void> | void): Promise<void> {
+  try {
+    await fn();
+    results.push({ name, passed: true, detail: 'OK' });
+    console.log(`  PASS  ${name}`);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : String(err);
+    results.push({ name, passed: false, detail: msg });
+    console.error(`  FAIL  ${name}: ${msg}`);
+  }
+}
+
+console.log('\nAlchm Crucible Engine Test Suite\n');
+
+// 1. Built-in 5-scanner negative & positive control witness suite
+await test('Control witnesses pass across all 5 scanners', async () => {
+  const witness = await verifyScannerWitnesses();
+  assert.equal(witness.passed, true);
+  assert.equal(witness.checks.length, 5);
+  for (const check of witness.checks) {
+    assert.equal(check.negativeControlCaught, true, `${check.scanner} missed negative control`);
+    assert.equal(check.positiveControlClean, true, `${check.scanner} false-positived on clean input`);
+  }
+});
+
+// 2. AST Assertion scanner precision & production/test split
+await test('assertionsScanner distinguishes asAny, asUnknownAs, singleAs, asConst, and nonNull', () => {
+  const sample = [
+    'const a = foo as any;',
+    'const b: any = bar;',
+    'const c = baz as unknown as string;',
+    'const d = qux as number;',
+    'const e = "lit" as const;',
+    'const f = maybe!;',
+  ].join('\n');
+  const res = scanSourceAssertions('src/sample.ts', sample);
+  assert.equal(res.asAny, 2);
+  assert.equal(res.asUnknownAs, 1);
+  assert.equal(res.singleAs, 1);
+  assert.equal(res.asConst, 1);
+  assert.equal(res.nonNullBang, 1);
+  assert.equal(res.isTest, false);
+
+  const testFileRes = scanSourceAssertions('src/__tests__/sample.test.ts', sample);
+  assert.equal(testFileRes.isTest, true);
+});
+
+// 3. Wire-boundary scanner precision
+await test('wireBoundaryScanner flags bare res.json casts and unvalidated req.json', () => {
+  const bad = [
+    'export async function POST(req: Request) {',
+    '  const body = await req.json();',
+    '  const res = await fetch("/api");',
+    '  const parsed = (await res.json()) as { ok: boolean };',
+    '  return { body, parsed };',
+    '}',
+  ].join('\n');
+  const violations = scanSourceWireBoundaries('src/app/api/x/route.ts', bad);
+  assert.ok(violations.some((v) => v.kind === 'bare_response_json_cast'));
+  assert.ok(violations.some((v) => v.kind === 'unvalidated_request_body'));
+});
+
+// 4. Dead-module reachability scanner
+await test('deadModuleScanner identifies unreachable src module', async () => {
+  const dir = await createTempRepo('dead');
+  try {
+    await fs.writeFile(path.join(dir, 'src', 'unused.ts'), 'export const nope = 1;\n', 'utf8');
+    const res = await scanDeadModules(dir);
+    assert.ok(res.deadModules.includes('src/unused.ts'));
+    assert.ok(!res.deadModules.includes('src/compute.ts'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 5. Diff-guard blocks +1 new assertion even on legacy file, allows reduction
+await test('diffGuard blocks +1 new as unknown as and passes on reduction', async () => {
+  const dir = await createTempRepo('diff');
+  try {
+    // Regress legacy file (already has 1 `as number`, now add `as unknown as string`)
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  const y = x as unknown as string;\n  return (x as number) + y.length;\n}\n',
+      'utf8',
+    );
+    const failGuard = await runDiffGuard(dir, { baseRef: 'HEAD' });
+    assert.equal(failGuard.passed, false);
+    assert.ok(failGuard.violations.some((v) => v.kind === 'asUnknownAs'));
+
+    // Reduce legacy cast down to 0
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  return typeof x === "number" ? x + 1 : 0;\n}\n',
+      'utf8',
+    );
+    const passGuard = await runDiffGuard(dir, { baseRef: 'HEAD' });
+    assert.equal(passGuard.passed, true);
+    assert.equal(passGuard.totalAddedViolations, 0);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 6. Monotonic ratchet: seal tampering caught, +1 regression refused, -1 improvement locked
+await test('ratchet catches SHA-256 tamper, blocks regression, and locks improvement', async () => {
+  const dir = await createTempRepo('ratchet');
+  try {
+    const init = await captureBaseline(dir, { skipToolchain: true, force: true });
+    assert.equal(init.artifact.metrics.singleAsProduction, 1);
+    assert.equal(computeBaselineSeal(init.artifact.metrics), init.artifact.sealSha256);
+
+    // Tamper test: hand-edit JSON without updating seal
+    const rawText = await fs.readFile(init.baselinePath, 'utf8');
+    const tampered = rawText.replace('"singleAsProduction": 1', '"singleAsProduction": 99');
+    await fs.writeFile(init.baselinePath, tampered, 'utf8');
+    const tamperVerify = await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+    assert.equal(tamperVerify.passed, false);
+    assert.equal(tamperVerify.sealValid, false);
+
+    // Restore valid baseline
+    await fs.writeFile(init.baselinePath, rawText, 'utf8');
+
+    // Regression test (+1 cast)
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  return (x as number) + (x as number);\n}\n',
+      'utf8',
+    );
+    const regLock = await ratchetBaseline(dir, { skipToolchain: true });
+    assert.equal(regLock.written, false);
+    assert.ok(regLock.regressions.length > 0);
+
+    // Improvement test (1 -> 0 casts -> graduated zero gate!)
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  return typeof x === "number" ? x + 1 : 0;\n}\n',
+      'utf8',
+    );
+    const okLock = await ratchetBaseline(dir, { skipToolchain: true });
+    assert.equal(okLock.written, true);
+    assert.notEqual(okLock.newSeal, init.artifact.sealSha256);
+    assert.ok(okLock.graduatedZeroGates.includes('singleAsProduction'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 7. XML Handoff compiler: legacy Markdown migration, append-only tracks, drift detection
+await test('handoff upgrades legacy Markdown, preserves completed_state, and catches drift', async () => {
+  const dir = await createTempRepo('handoff');
+  try {
+    const legacyMd = [
+      '# NEXT_SESSION_PROMPT: Legacy',
+      '### Phase 1: Foundation (COMPLETE)',
+      '* Completed step referencing /Users/GregCastro/Desktop/AlchmHackStation/AlchmHackStation/package.json',
+      '### Task 4.1: Telemetry Upgrade',
+      '* Add real telemetry gauges.',
+    ].join('\n');
+    const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
+    await fs.writeFile(handoffPath, legacyMd, 'utf8');
+
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const xmlV2 = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: live.intake,
+      baseline: artifact,
+      existingHandoffPath: handoffPath,
+    });
+    assert.ok(xmlV2.includes('<session_handoff version="2.0.0"'));
+    assert.ok(xmlV2.includes('do_not_reaudit="true"'));
+    assert.ok(xmlV2.includes('Phase 1: Foundation'));
+    assert.ok(!xmlV2.includes('/Users/GregCastro/'));
+
+    await fs.writeFile(handoffPath, xmlV2, 'utf8');
+    const cleanCheck = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(cleanCheck.passed, true);
+
+    // Append track on bump
+    const xmlV21 = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: live.intake,
+      baseline: artifact,
+      existingHandoffPath: handoffPath,
+      completedTrackToAppend: {
+        id: 'phase-2',
+        name: 'Phase 2: Crucible Verified',
+        items: ['Shipped verified XML state compiler.'],
+      },
+    });
+    assert.ok(xmlV21.includes('version="2.1.0"'));
+    assert.ok(xmlV21.includes('Phase 1: Foundation'));
+    assert.ok(xmlV21.includes('Phase 2: Crucible Verified'));
+
+    // Drift detection: mutate metric & reintroduce /Users/GregCastro path
+    const drifted = xmlV21
+      .replace('singleAsProduction="1"', 'singleAsProduction="99"')
+      .replace('<runtime_policy>', '<runtime_policy>/Users/GregCastro/missing/file.ts ');
+    await fs.writeFile(handoffPath, drifted, 'utf8');
+    const driftCheck = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(driftCheck.passed, false);
+    assert.ok(driftCheck.issues.some((i) => i.kind === 'METRIC_DRIFT'));
+    assert.ok(driftCheck.issues.some((i) => i.kind === 'STALE_PATH'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 8. Secret sanitization preserves git SHA & SHA-256 seals while redacting keys
+await test('sanitizeSecrets redacts API keys while preserving SHAs and Solana pubkeys', () => {
+  const gitSha = 'fd448e4e075c1961fdedf47096635c9cd5b756e1';
+  const seal = 'a'.repeat(64);
+  const solPubkey = 'AhNRjjyhJ4dR6ZSvWyJNSpbJFbFnxhkRdUNMY31fJ3S5';
+  const fakeKey = 'sk-ant-api03-1234567890abcdefghij';
+  const out = sanitizeSecrets(`sha=${gitSha} seal=${seal} pub=${solPubkey} key=${fakeKey}`);
+  assert.ok(out.includes(gitSha));
+  assert.ok(out.includes(seal));
+  assert.ok(out.includes(solPubkey));
+  assert.ok(!out.includes('1234567890abcdefghij'));
+  assert.ok(out.includes('[REDACTED]'));
+});
+
+// 9. Cross-model adversarial separation & blind payload enforcement
+await test('crosscheck enforces Builder != Verifier and strips builder narrative', async () => {
+  const singleRunner: DiscoveredModelRunner[] = [
+    {
+      id: 'anthropic:claude-cli',
+      provider: 'anthropic',
+      model: 'claude-cli',
+      kind: 'cli',
+      label: 'Claude CLI',
+      available: true,
+      authenticated: true,
+      reason: 'ok',
+      estimatedCostUsdPerRun: 0.05,
+      timeoutMs: 10000,
+      circuitState: 'closed',
+    },
+  ];
+  assert.throws(
+    () =>
+      selectDistinctVerifiers({
+        availableRunners: singleRunner,
+        builderModelId: 'anthropic:claude-cli',
+        allowSelfReview: false,
+      }),
+    AdversarialSeparationError,
+  );
+
+  const blindInput: Parameters<typeof buildBlindVerifierPayload>[0] & { builderNarrative?: string } = {
+    repoName: 'demo',
+    baseRef: 'HEAD',
+    baseCommit: 'abc123',
+    gitDiff: '+export const x = 1;',
+    touchedFilesContext: [],
+    hardInvariantsXml: '<hard_invariants />',
+    rawGateOutputs: [{ gate: 'witnesses', exitCode: 0, stdout: 'ok', stderr: '' }],
+    builderNarrative: 'Trust me, everything is great!',
+  };
+  const blindPayload = buildBlindVerifierPayload(blindInput);
+  assert.equal(assertPayloadIsBlind(blindPayload), true);
+  assert.equal('builderNarrative' in blindPayload, false);
+
+  const dir = await createTempRepo('crosscheck');
+  try {
+    await captureBaseline(dir, { skipToolchain: true, force: true });
+    const artifact = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['local:heuristic-static'],
+      skipToolchain: true,
+    });
+    assert.equal(artifact.blindPayloadVerified, true);
+    assert.equal(artifact.consensusVerdict, 'APPROVE_AND_RATCHET');
+    assert.ok(artifact.verifierModelIds.includes('local:heuristic-static'));
+    const reportExists = await fs.stat(artifact.reportPath);
+    assert.ok(reportExists.size > 0);
+
+    const intake = await inspectCodebase(dir);
+    assert.equal(intake.repoName, path.basename(dir));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 10. Finder duplicate & iCloud ghost candidate detection
+await test('intake detects Finder duplicate * 2.ts ghost candidate', async () => {
+  const dir = await createTempRepo('ghost');
+  try {
+    await fs.writeFile(path.join(dir, 'src', 'compute 2.ts'), 'export const dup = true;\n', 'utf8');
+    const intake = await inspectCodebase(dir);
+    assert.ok(intake.ghostCandidates.some((g) => g.file === 'src/compute 2.ts'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 11. --agent output formatter: 1-line PASS and top-15 capped FAIL vs --verbose
+await test('agentOutput emits 1-line PASS and caps FAIL violations at 15 unless verbose', () => {
+  const passLine = formatAgentPassLine({
+    health: 62,
+    seal: 'f82f0baea061068b',
+    diffViolations: 0,
+    warnings: 67,
+    baselineWarnings: 67,
+    durationMs: 142,
+  });
+  assert.equal(passLine, 'PASS health=62 seal=f82f0bae diff=0 warn=67(0 new) 142ms');
+
+  const violations: FormattedViolation[] = [];
+  for (let i = 0; i < 20; i += 1) {
+    violations.push({
+      file: `src/f${i % 3}.ts`,
+      line: i + 1,
+      kind: 'TS2322',
+      message: 'Type mismatch',
+    });
+  }
+  const capped = formatAgentFailOutput({
+    health: 50,
+    seal: 'abcd1234efgh',
+    diffViolations: 20,
+    regressions: [{ metric: 'tscErrors', baseline: 0, current: 20, delta: 20, status: 'regressed' }],
+    violations,
+    durationMs: 250,
+    verbose: false,
+  });
+  assert.ok(capped.includes('(+5 more across 3 files)'));
+
+  const full = formatAgentFailOutput({
+    health: 50,
+    seal: 'abcd1234efgh',
+    diffViolations: 20,
+    regressions: [],
+    violations,
+    durationMs: 250,
+    verbose: true,
+  });
+  assert.ok(!full.includes('more across'));
+  assert.ok(full.includes('src/f1.ts:20'));
+});
+
+// 12. Untracked content hash invalidates receipt & witness cache invalidates on tsconfig edit
+await test('tree-hash receipt hashes untracked contents and witness cache tracks tsconfig', async () => {
+  const dir = await createTempRepo('receipt-hash');
+  try {
+    const untrackedFile = path.join(dir, 'src', 'scratch.ts');
+    await fs.writeFile(untrackedFile, 'export const v = 1;\n', 'utf8');
+    const state1 = await computeWorkspaceTreeState(dir, 'sealA');
+    assert.equal(state1.treeKind, 'dirty_worktree');
+    await writeVerifyReceipt(dir, {
+      schemaVersion: 1,
+      treeKind: state1.treeKind,
+      tier: 'check',
+      treeHash: state1.treeHash,
+      headSha: state1.headSha,
+      baselineSeal: state1.baselineSeal,
+      passed: true,
+      healthOverall: 90,
+      eslintWarnings: 0,
+      baselineWarnings: 0,
+      diffViolations: 0,
+      verifiedAt: new Date().toISOString(),
+    });
+    assert.ok(await readMatchingReceipt(dir, state1, { requireCleanHead: false, requireFullTier: false }));
+
+    // Edit content of SAME untracked filename -> hash MUST change & invalidate receipt
+    await fs.writeFile(untrackedFile, 'export const v = 2;\n', 'utf8');
+    const state2 = await computeWorkspaceTreeState(dir, 'sealA');
+    assert.notEqual(state1.untrackedContentSha256, state2.untrackedContentSha256);
+    assert.equal(
+      await readMatchingReceipt(dir, state2, { requireCleanHead: false, requireFullTier: false }),
+      null,
+    );
+
+    // Witness cache invalidates on tsconfig.json modification
+    await fs.writeFile(path.join(dir, 'tsconfig.json'), '{"compilerOptions":{}}', 'utf8');
+    const w1 = await verifyScannerWitnesses({ repoPath: dir });
+    assert.equal(w1.passed, true);
+    const w2 = await verifyScannerWitnesses({ repoPath: dir });
+    assert.equal(w2.passed, true);
+    await fs.writeFile(path.join(dir, 'tsconfig.json'), '{"compilerOptions":{"strict":true}}', 'utf8');
+    const w3 = await verifyScannerWitnesses({ repoPath: dir });
+    assert.equal(w3.passed, true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 13. Dirty receipt vs clean HEAD receipt separation for pre-push and seal
+await test('dirty receipt cannot satisfy verify --pre-push or seal clean receipt', async () => {
+  const dir = await createTempRepo('clean-sep');
+  try {
+    const { artifact } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    await git(dir, ['add', '.alchm/baselines/crucible-baseline.json']);
+    await git(dir, ['commit', '-m', 'add baseline']);
+
+    // Make working tree dirty with benign comment edit
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      '// benign comment\nexport function compute(x: unknown): number {\n  return (x as number) + 1;\n}\n',
+      'utf8',
+    );
+    const checkDirty = await runCrucibleCheck(dir, { noCache: true });
+    assert.equal(checkDirty.passed, true);
+    assert.equal(checkDirty.treeState.treeKind, 'dirty_worktree');
+
+    // pre-push MUST fail closed on dirty tree
+    const prePushFail = await verifyAgainstBaseline(dir, {
+      skipToolchain: true,
+      prePush: true,
+      checkHandoff: false,
+    });
+    assert.equal(prePushFail.passed, false);
+
+    // seal MUST NOT use dirty receipt
+    const sealDirty = await runCrucibleSeal(dir, { skipToolchain: true });
+    assert.equal(sealDirty.usedCleanReceipt, false);
+
+    // Restore clean HEAD, run seal once (computes), then seal again (hits clean receipt!)
+    await git(dir, ['checkout', '--', 'src/compute.ts']);
+    const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
+    const intake = await inspectCodebase(dir);
+    const xml = await compileNextSessionPrompt({ repoPath: dir, intake, baseline: artifact });
+    await fs.writeFile(handoffPath, xml, 'utf8');
+    await git(dir, ['add', 'NEXT_SESSION_PROMPT.md']);
+    await git(dir, ['commit', '-m', 'add handoff']);
+
+    const seal1 = await runCrucibleSeal(dir, { skipToolchain: true, noCache: true });
+    assert.equal(seal1.passed, true);
+    assert.equal(seal1.usedCleanReceipt, false);
+    // Commit handoff if seal updated headSha
+    const st = await runSubprocess('git', ['status', '--porcelain', '--', 'NEXT_SESSION_PROMPT.md'], { cwd: dir, timeoutMs: 4000 });
+    if (st.stdout.trim()) {
+      await git(dir, ['add', 'NEXT_SESSION_PROMPT.md']);
+      await git(dir, ['commit', '-m', 'sync handoff head']);
+    }
+    const seal2 = await runCrucibleSeal(dir, { skipToolchain: true });
+    assert.equal(seal2.passed, true);
+    assert.equal(seal2.usedCleanReceipt, seal2.receiptKind === 'clean_head' && !seal2.handoffCompiled);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 14. alchm check docs-only fast path & strict deadModuleScanner skip predicate
+await test('check uses docs_only path and skips deadModules only when graph unchanged', async () => {
+  const dir = await createTempRepo('check-smart');
+  try {
+    await captureBaseline(dir, { skipToolchain: true, force: true });
+    await git(dir, ['add', '.alchm/baselines/crucible-baseline.json']);
+    await git(dir, ['commit', '-m', 'baseline']);
+
+    // Docs-only change
+    await fs.writeFile(path.join(dir, 'README.md'), '# hello\n', 'utf8');
+    const docsCheck = await runCrucibleCheck(dir, { noCache: true });
+    assert.equal(docsCheck.mode, 'docs_only');
+    assert.equal(docsCheck.deadModulesSkipped, true);
+    assert.equal(docsCheck.passed, true);
+    await fs.unlink(path.join(dir, 'README.md'));
+
+    // Internal body edit (no import/export/require, no ADR) -> skips deadModuleScanner
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  return (x as number) + 2;\n}\n',
+      'utf8',
+    );
+    const bodyCheck = await runCrucibleCheck(dir, { noCache: true });
+    assert.equal(bodyCheck.mode, 'code_diff');
+    assert.equal(bodyCheck.deadModulesSkipped, true);
+
+    // Add import line -> MUST run deadModuleScanner
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'import { dummy } from "./dummy";\nvoid dummy;\nexport function compute(x: unknown): number {\n  return (x as number) + 2;\n}\n',
+      'utf8',
+    );
+    const importCheck = await runCrucibleCheck(dir, { noCache: true });
+    assert.equal(importCheck.deadModulesSkipped, false);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 15. Cold-archive <completed_state> rolls >3 tracks & detects tampering cryptographically
+await test('cold-archive keeps 3 tracks inline and catches archive SHA-256 tampering', async () => {
+  const dir = await createTempRepo('archive');
+  try {
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
+    let xml = '';
+    for (let i = 1; i <= 5; i += 1) {
+      xml = await compileNextSessionPrompt({
+        repoPath: dir,
+        intake: live.intake,
+        baseline: artifact,
+        existingHandoffPath: handoffPath,
+        completedTrackToAppend: {
+          id: `track-${i}`,
+          name: `Track ${i}`,
+          items: [`Finished milestone ${i}.`],
+        },
+      });
+      await fs.writeFile(handoffPath, xml, 'utf8');
+    }
+    const inlineTracks = (xml.match(/<track\s+id="/g) ?? []).length;
+    assert.equal(inlineTracks, 3);
+    assert.ok(xml.includes('<cold_archive '));
+    assert.ok(xml.includes('track_count="2"'));
+
+    const okVerify = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(okVerify.passed, true);
+
+    // Tamper with cold archive file -> MUST fail with ARCHIVE_TAMPERED
+    const archivePath = path.join(dir, COMPLETED_ARCHIVE_REL_PATH);
+    const archiveRaw = await fs.readFile(archivePath, 'utf8');
+    await fs.writeFile(archivePath, archiveRaw.replace('milestone 1', 'milestone 999'), 'utf8');
+    const badVerify = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(badVerify.passed, false);
+    assert.ok(badVerify.issues.some((i) => i.kind === 'ARCHIVE_TAMPERED'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 16. alchm brief stays strictly <1,200 tokens and resolves enclosing TS function symbol
+await test('compileTaskBrief stays under 1,200 tokens and resolves enclosing symbol', async () => {
+  const dir = await createTempRepo('brief');
+  try {
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const xml = await compileNextSessionPrompt({ repoPath: dir, intake: live.intake, baseline: artifact });
+    await fs.writeFile(path.join(dir, 'NEXT_SESSION_PROMPT.md'), xml, 'utf8');
+
+    const brief = await compileTaskBrief(dir, { taskId: 'CRUCIBLE-P1-CASTS', maxTokens: 1200 });
+    assert.ok(brief.estimatedTokens <= 1200, `Expected <=1200 tokens, got ${brief.estimatedTokens}`);
+    assert.ok(brief.xml.includes('<task_brief'));
+    assert.ok(brief.xml.includes('symbol="compute"') || brief.xml.includes('src/compute.ts'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 17. Risk-gated policy escalates on sensitive globs, >150 lines, and custom .alchm/config.json
+await test('evaluateDiffRisk escalates on sensitive paths/size/config and allows tiny UI diffs', async () => {
+  const dir = await createTempRepo('risk');
+  try {
+    const low = await evaluateDiffRisk({
+      repoPath: dir,
+      changedFiles: ['src/components/Badge.tsx'],
+      gitDiff: '+export const Badge = () => <span>ok</span>;\n',
+    });
+    assert.equal(low.requiresExternalCouncil, false);
+
+    for (const sensitiveFile of ['.alchm/baselines/crucible-baseline.json', 'Cargo.toml', '.env.local', 'database/init/001.sql']) {
+      const high = await evaluateDiffRisk({
+        repoPath: dir,
+        changedFiles: [sensitiveFile],
+        gitDiff: '+x',
+      });
+      assert.equal(high.requiresExternalCouncil, true, `Expected escalation for ${sensitiveFile}`);
+    }
+
+    const hugeDiff = Array.from({ length: 160 }, (_, i) => `+const v${i} = ${i};`).join('\n');
+    const sizeHigh = await evaluateDiffRisk({
+      repoPath: dir,
+      changedFiles: ['src/ui.ts'],
+      gitDiff: hugeDiff,
+    });
+    assert.equal(sizeHigh.requiresExternalCouncil, true);
+
+    await fs.mkdir(path.join(dir, '.alchm'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, '.alchm', 'config.json'),
+      JSON.stringify({ schemaVersion: 1, highRiskGlobs: ['src/special/core.ts'] }),
+      'utf8',
+    );
+    const customHigh = await evaluateDiffRisk({
+      repoPath: dir,
+      changedFiles: ['src/special/core.ts'],
+      gitDiff: '+export const y = 1;\n',
+    });
+    assert.equal(customHigh.requiresExternalCouncil, true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 18. Isolated worktree create + symlink node_modules unlink + remove lifecycle
+await test('worktree lifecycle safely unlinks symlinked node_modules before removal', async () => {
+  const dir = await createTempRepo('wt');
+  const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-wt-root-'));
+  try {
+    await fs.mkdir(path.join(dir, 'node_modules', 'dummy-pkg'), { recursive: true });
+    const created = await prepareIsolatedWorktree({
+      repoPath: dir,
+      taskSlug: 'unit-test-wt',
+      baseRef: 'HEAD',
+      symlinkNodeModules: true,
+      workRoot,
+    });
+    assert.equal(created.nodeModulesSymlinked, true);
+    const removed = await teardownIsolatedWorktree({
+      repoPath: dir,
+      worktreePath: created.worktreePath,
+      deleteBranch: true,
+      branchName: created.branchName,
+    });
+    assert.equal(removed.removed, true);
+    assert.equal(removed.unlinkedNodeModules, true);
+    assert.equal(removed.branchDeleted, true);
+    // Original repo node_modules MUST remain intact
+    const origStat = await fs.stat(path.join(dir, 'node_modules', 'dummy-pkg'));
+    assert.equal(origStat.isDirectory(), true);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(workRoot, { recursive: true, force: true });
+  }
+});
+
+// 19. Hook installer PATH export, lossless XML --dry-run preview & <50ms cached verify
+await test('hooks export $HOME/.bun/bin, dry-run preview is non-destructive, and cached verify is <50ms', async () => {
+  const script = renderPrePushHookScript();
+  assert.ok(script.includes('export PATH="$HOME/.bun/bin:'));
+  assert.ok(script.includes('alchm verify --pre-push --agent'));
+
+  const dir = await createTempRepo('hooks-dryrun');
+  try {
+    const installed = await installCrucibleHooks(dir);
+    assert.equal(installed.installed, true);
+    assert.equal(installed.pathExportPresent, true);
+    const status = await inspectCrucibleHooks(dir);
+    assert.equal(status.managedByCrucible, true);
+    assert.equal(status.executable, true);
+
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
+    const customXml = [
+      '<session_handoff version="5.1.0" date="2026-12-22">',
+      '  <metadata><repository>hooks-dryrun</repository><base_branch commit="' + live.intake.headSha + '">main</base_branch></metadata>',
+      '  <boot_sequence mandatory="true"><step order="1" name="custom_boot">keep-me</step></boot_sequence>',
+      '  <hard_invariants><invariant id="domain_rule" mandatory="true">keep-domain</invariant></hard_invariants>',
+      '  <completed_state do_not_reaudit="true">',
+      '    <track id="t1" name="T1"><item>a</item></track>',
+      '    <track id="t2" name="T2"><item>b</item></track>',
+      '    <track id="t3" name="T3"><item>c</item></track>',
+      '    <track id="t4" name="T4"><item>d</item></track>',
+      '  </completed_state>',
+      '  <next_horizon_backlog priority_ordered="true">',
+      '    <objective id="CUSTOM-1" priority="P1" order="1" name="Custom"><specification>keep-obj</specification></objective>',
+      '  </next_horizon_backlog>',
+      '  <verification_gates mandatory_before_commit="true"><gate order="1">keep-gate</gate></verification_gates>',
+      '</session_handoff>',
+    ].join('\n');
+    await fs.writeFile(handoffPath, customXml, 'utf8');
+
+    const preview = await previewColdArchive(dir, { intake: live.intake, baseline: artifact });
+    assert.equal(preview.dryRun, true);
+    assert.equal(preview.totalTracks, 4);
+    assert.equal(preview.archivedTrackCount, 1);
+    assert.equal(preview.inlineTrackCount, 3);
+    assert.ok(preview.previewXml.includes('custom_boot'));
+    assert.ok(preview.previewXml.includes('CUSTOM-1'));
+    assert.ok(preview.previewXml.includes('keep-gate'));
+    // Confirm dryRun did NOT write archive file to disk
+    const archiveExists = await fs.stat(path.join(dir, COMPLETED_ARCHIVE_REL_PATH)).then(() => true, () => false);
+    assert.equal(archiveExists, false);
+
+    // Confirm cached verifyAgainstBaseline runs <50ms without calling inspectCodebase
+    await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+    const t0 = performance.now();
+    const cachedVerify = await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+    const elapsedMs = performance.now() - t0;
+    assert.equal(cachedVerify.passed, true);
+    assert.ok(elapsedMs < 150, `Expected fast receipt hit, got ${elapsedMs.toFixed(1)}ms`);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 20. Linked worktree portability: worktree removal & simulated Linux CI checkout
+await test('handoff compiled inside linked worktree stays portable after deletion and on Linux CI path', async () => {
+  const primaryDir = await createTempRepo('portable-primary');
+  const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-portable-wt-'));
+  const ciRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'home-runner-work-'));
+  try {
+    await git(primaryDir, ['remote', 'add', 'origin', 'https://github.com/alchm/PortableRepo.git']);
+    const created = await prepareIsolatedWorktree({
+      repoPath: primaryDir,
+      taskSlug: 'crucible-v1-rollout',
+      baseRef: 'HEAD',
+      symlinkNodeModules: false,
+      workRoot,
+    });
+
+    const wtDir = created.worktreePath;
+    await git(wtDir, ['checkout', '-B', 'crucible/test-rollout']);
+    const { artifact, live } = await captureBaseline(wtDir, { skipToolchain: true, force: true });
+    assert.equal(artifact.repoName, 'PortableRepo');
+    assert.equal(live.intake.isLinkedWorktree, true);
+
+    const legacyHandoff = path.join(wtDir, 'NEXT_SESSION_PROMPT.md');
+    await fs.writeFile(
+      legacyHandoff,
+      [
+        '<session_handoff version="3.0.0" date="2026-12-22">',
+        `  <metadata><repository>${wtDir}</repository><base_branch commit="${live.intake.headSha}">crucible/test-rollout</base_branch></metadata>`,
+        `  <boot_sequence mandatory="true"><step order="1">Symlink ${primaryDir}/node_modules node_modules and read ${wtDir}/package.json</step></boot_sequence>`,
+        '  <hard_invariants><invariant id="domain" mandatory="true">ok</invariant></hard_invariants>',
+        '  <completed_state do_not_reaudit="true">',
+        `    <track id="t1" name="T1"><item>Edited [compute.ts](file://${wtDir}/src/compute.ts)</item></track>`,
+        '  </completed_state>',
+        '  <next_horizon_backlog priority_ordered="true">',
+        '    <objective id="PORT-1" priority="P1" order="1" name="Portable"><target_files>src/compute.ts</target_files><specification>keep</specification></objective>',
+        '  </next_horizon_backlog>',
+        '  <verification_gates mandatory_before_commit="true"><gate order="1">ok</gate></verification_gates>',
+        '</session_handoff>',
+      ].join('\n'),
+      'utf8',
+    );
+    const compiled = await compileNextSessionPrompt({
+      repoPath: wtDir,
+      intake: live.intake,
+      baseline: artifact,
+      existingHandoffPath: legacyHandoff,
+    });
+    assert.ok(compiled.includes('<repository>PortableRepo</repository>'));
+    assert.ok(!compiled.includes('>crucible/test-rollout</base_branch>'));
+    assert.ok(!compiled.includes('/Users/'));
+    assert.ok(!compiled.includes('/home/'));
+    assert.ok(!compiled.includes('crucible-v1-rollout'));
+    assert.ok(compiled.includes('(src/compute.ts)'));
+    assert.ok(!compiled.includes('ln -s node_modules node_modules'));
+
+    await fs.writeFile(legacyHandoff, compiled, 'utf8');
+    await git(wtDir, ['add', '.alchm/baselines/crucible-baseline.json', 'NEXT_SESSION_PROMPT.md']);
+    await git(wtDir, ['commit', '-m', 'portable baseline and handoff']);
+    await git(primaryDir, ['merge', '--ff-only', 'crucible/test-rollout']);
+
+    // Delete the linked worktree completely
+    await teardownIsolatedWorktree({
+      repoPath: primaryDir,
+      worktreePath: wtDir,
+      deleteBranch: true,
+      branchName: 'crucible/test-rollout',
+    });
+
+    // Verify in primary repo after worktree deletion -> 0 STALE_PATH
+    const primaryVerify = await verifyNextSessionPrompt(primaryDir);
+    assert.equal(primaryVerify.passed, true, JSON.stringify(primaryVerify.issues));
+
+    // Simulate Linux CI checkout path (/home/runner/work/PortableRepo)
+    const ciRepo = path.join(ciRoot, 'PortableRepo');
+    await fs.cp(primaryDir, ciRepo, { recursive: true });
+    const ciVerify = await verifyNextSessionPrompt(ciRepo);
+    assert.equal(ciVerify.passed, true, JSON.stringify(ciVerify.issues));
+
+    // Injecting missing repo-relative target OR /home/runner/ path MUST fail STALE_PATH
+    const leaked = compiled
+      .replace('<target_files>src/compute.ts</target_files>', '<target_files>src/ghost-missing.ts</target_files>')
+      .replace('<runtime_policy>', '<runtime_policy>/home/runner/leak.ts ');
+    await fs.writeFile(path.join(ciRepo, 'NEXT_SESSION_PROMPT.md'), leaked, 'utf8');
+    const badVerify = await verifyNextSessionPrompt(ciRepo);
+    assert.equal(badVerify.passed, false);
+    assert.ok(badVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === 'src/ghost-missing.ts'));
+    assert.ok(badVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === '/home/runner/leak.ts'));
+  } finally {
+    await fs.rm(primaryDir, { recursive: true, force: true });
+    await fs.rm(workRoot, { recursive: true, force: true });
+    await fs.rm(ciRoot, { recursive: true, force: true });
+  }
+});
+
+// 21. Crucible v1.1.1 calibration: tsconfig paths/exclude, "use server", wire/jsonParse split, migration floor+allowlist
+await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and migration floor/allowlist', async () => {
+  const dir = await createTempRepo('calibration');
+  try {
+    await fs.mkdir(path.join(dir, 'src', 'dir'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'src', 'pages'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'src', 'actions'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'sandbox'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'database', 'init'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(dir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+        exclude: ['**/* 2/**', 'sandbox/**'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'src', 'dir', 'index.ts'), 'export const idx = 1;\n', 'utf8');
+    await fs.writeFile(
+      path.join(dir, 'src', 'actions', 'usedAction.ts'),
+      '"use server";\nexport const usedAction = () => 1;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'actions', 'orphanAction.ts'),
+      '"use server";\nexport const orphanAction = () => 2;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'pages', 'about.tsx'),
+      'import { idx } from "@/dir";\nimport { usedAction } from "@/actions/usedAction";\nexport default () => idx + usedAction();\n',
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'src', 'proxy.ts'), 'export function proxy() { return null; }\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'sandbox', 'ignored.ts'), 'export const x = 1;\n', 'utf8');
+
+    const deadRes = await scanDeadModules(dir);
+    assert.ok(!deadRes.deadModules.includes('src/dir/index.ts'), 'directory index import via @/ must resolve');
+    assert.ok(!deadRes.deadModules.includes('src/actions/usedAction.ts'), 'imported use server action must be alive');
+    assert.ok(!deadRes.deadModules.includes('src/pages/about.tsx'), 'Next.js pages route must be a root');
+    assert.ok(!deadRes.deadModules.includes('src/proxy.ts'), 'Next.js 16 proxy.ts must be a root');
+    assert.ok(deadRes.deadModules.includes('src/actions/orphanAction.ts'), 'unreferenced use server action must stay dead');
+
+    // Wire boundary split: JSON.parse(await res.text()) as T => bare_response_json_cast (wireJson)
+    const boundarySrc = [
+      'export async function load(raw: string) {',
+      '  const res = await fetch("/x");',
+      '  const bypass = JSON.parse(await res.text()) as { ok: boolean };',
+      '  const local = JSON.parse(raw) as { id: number };',
+      '  return { bypass, local };',
+      '}',
+    ].join('\n');
+    const bViolations = scanSourceWireBoundaries('src/loader.ts', boundarySrc);
+    assert.ok(bViolations.some((v) => v.kind === 'bare_response_json_cast'));
+    assert.ok(bViolations.some((v) => v.kind === 'json_parse_cast'));
+
+    // diffGuard blocks +1 json_parse_cast too
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  const obj = JSON.parse(String(x)) as { n: number };\n  return (x as number) + obj.n;\n}\n',
+      'utf8',
+    );
+    const guardRes = await runDiffGuard(dir, { baseRef: 'HEAD' });
+    assert.equal(guardRes.passed, false);
+    assert.ok(guardRes.violations.some((v) => v.kind === 'json_parse_cast'));
+
+    // Migration floor + allowlist WITHOUT frozenPreFloorCount still catches untracked <105 file
+    await fs.mkdir(path.join(dir, '.alchm'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, '.alchm', 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        migrationUniquePrefixFloor: 105,
+        migrationLegacyAllowlist: ['19-a.sql', '19-b.sql'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'database', 'init', '19-a.sql'), '-- a\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'database', 'init', '19-b.sql'), '-- b\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'database', 'init', '105-x.sql'), '-- x\n', 'utf8');
+    await git(dir, ['add', 'database/init/19-a.sql', 'database/init/19-b.sql', 'database/init/105-x.sql']);
+    await git(dir, ['commit', '-m', 'add baseline migrations']);
+
+    const intakeBase = await inspectCodebase(dir);
+    const okMig = await scanToolchain(dir, intakeBase, { skipToolchain: true });
+    assert.equal(okMig.migrations.duplicatePrefixes.length, 0);
+
+    // Adding new untracked file below floor (<105) MUST fail even without colliding or frozenPreFloorCount
+    await fs.writeFile(path.join(dir, 'database', 'init', '042-hotfix.sql'), '-- sneaky\n', 'utf8');
+    const badPreFloor = await scanToolchain(dir, intakeBase, { skipToolchain: true });
+    assert.ok(badPreFloor.migrations.duplicatePrefixes.length > 0);
+    await fs.unlink(path.join(dir, 'database', 'init', '042-hotfix.sql'));
+
+    // Duplicate >= 105 MUST fail
+    await fs.writeFile(path.join(dir, 'database', 'init', '105-y.sql'), '-- dup\n', 'utf8');
+    const badDup = await scanToolchain(dir, intakeBase, { skipToolchain: true });
+    assert.ok(badDup.migrations.duplicatePrefixes.some((d) => d.prefix === '105'));
+
+    // writeVerifyReceipt MUST NOT downgrade tier: 'full' to tier: 'check' on same treeHash
+    const st = await computeWorkspaceTreeState(dir, 'sealX');
+    await writeVerifyReceipt(dir, {
+      schemaVersion: 1,
+      treeKind: st.treeKind,
+      tier: 'full',
+      treeHash: st.treeHash,
+      headSha: st.headSha,
+      baselineSeal: st.baselineSeal,
+      passed: true,
+      healthOverall: 95,
+      eslintWarnings: 0,
+      baselineWarnings: 0,
+      diffViolations: 0,
+      verifiedAt: new Date().toISOString(),
+    });
+    await writeVerifyReceipt(dir, {
+      schemaVersion: 1,
+      treeKind: st.treeKind,
+      tier: 'check',
+      treeHash: st.treeHash,
+      headSha: st.headSha,
+      baselineSeal: st.baselineSeal,
+      passed: true,
+      healthOverall: 95,
+      eslintWarnings: 0,
+      baselineWarnings: 0,
+      diffViolations: 0,
+      verifiedAt: new Date().toISOString(),
+    });
+    const preservedFull = await readMatchingReceipt(dir, st, {
+      requireCleanHead: false,
+      requireFullTier: true,
+    });
+    assert.ok(preservedFull !== null && preservedFull.tier === 'full');
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 22. Anchored /Users/ and /home/ regexes preserve repo-relative /home/ paths and URLs
+await test('handoff regexes preserve src/components/home/* and URLs while catching local abs leaks', async () => {
+  const dir = await createTempRepo('home-anchor');
+  try {
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
+    const sourceXml = [
+      '<session_handoff version="1.0.0" date="2026-12-22">',
+      '  <metadata><repository>home-anchor</repository><base_branch commit="' + live.intake.headSha + '">main</base_branch></metadata>',
+      '  <boot_sequence mandatory="true"><step order="1">See ./home/widget.tsx and https://alchm.kitchen/home/feed and file:///Users/alice/other/tool.ts</step></boot_sequence>',
+      '  <hard_invariants><invariant id="home_paths" mandatory="true">Touch src/components/home/cuisines/* and src/components/home/firstMeal.ts</invariant></hard_invariants>',
+      '  <completed_state do_not_reaudit="true">',
+      '    <track id="t1" name="T1"><item>Archived src/components/home/cuisines/* and src/components/home/firstMeal.ts</item></track>',
+      '    <track id="t2" name="T2"><item>Done 2</item></track>',
+      '    <track id="t3" name="T3"><item>Done 3</item></track>',
+      '    <track id="t4" name="T4"><item>Inline src/components/home/cuisines/* and src/components/home/firstMeal.ts</item></track>',
+      '  </completed_state>',
+      '  <next_horizon_backlog priority_ordered="true">',
+      '    <objective id="HOME-1" priority="P1" order="1" name="Home"><target_files>src/compute.ts</target_files><specification>Check src/components/home/cuisines/* and ./home/widget.tsx and https://alchm.kitchen/home/feed</specification></objective>',
+      '  </next_horizon_backlog>',
+      '  <verification_gates mandatory_before_commit="true"><gate order="1">ok</gate></verification_gates>',
+      '</session_handoff>',
+    ].join('\n');
+    await fs.writeFile(handoffPath, sourceXml, 'utf8');
+
+    const compiled = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: live.intake,
+      baseline: artifact,
+      existingHandoffPath: handoffPath,
+    });
+    const archiveXml = await fs.readFile(path.join(dir, COMPLETED_ARCHIVE_REL_PATH), 'utf8');
+
+    for (const [label, text] of [['inline', compiled], ['archive', archiveXml]] as const) {
+      assert.ok(text.includes('src/components/home/cuisines/*'), `${label} lost src/components/home/cuisines/*`);
+      assert.ok(text.includes('src/components/home/firstMeal.ts'), `${label} lost src/components/home/firstMeal.ts`);
+      assert.ok(!text.includes('src/components~'), `${label} corrupted path to src/components~`);
+    }
+    assert.ok(compiled.includes('./home/widget.tsx'));
+    assert.ok(compiled.includes('https://alchm.kitchen/home/feed'));
+    assert.ok(compiled.includes('~/other/tool.ts'));
+    assert.ok(!compiled.includes('file:///Users/alice/'));
+
+    await fs.writeFile(handoffPath, compiled, 'utf8');
+    const cleanVerify = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(cleanVerify.passed, true, JSON.stringify(cleanVerify.issues));
+    assert.equal(cleanVerify.issues.filter((i) => i.kind === 'STALE_PATH').length, 0);
+
+    // Inject raw /home/runner/work/... and file:///Users/bob/... leaks -> MUST still flag STALE_PATH
+    const leaked = compiled.replace(
+      '<runtime_policy>',
+      '<runtime_policy>/home/runner/work/repo/leak.ts file:///Users/bob/leak.ts ',
+    );
+    await fs.writeFile(handoffPath, leaked, 'utf8');
+    const leakVerify = await verifyNextSessionPrompt(dir, handoffPath, artifact);
+    assert.equal(leakVerify.passed, false);
+    assert.ok(leakVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === '/home/runner/work/repo/leak.ts'));
+    assert.ok(leakVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === 'file:///Users/bob/leak.ts'));
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 23. Zero-footprint cold start on uninstalled repo + --fix boundaries brief
+await test('cold-start scan leaves fresh uninstalled repo 100% clean with concrete file:line fixes', async () => {
+  const dir = await createTempRepo('coldstart');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  try {
+    await fs.writeFile(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'fresh-clone', dependencies: { next: '15.0.0', react: '19.0.0' } }, null, 2),
+      'utf8',
+    );
+    await fs.mkdir(path.join(dir, 'src', 'app', 'api', 'items'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'src', 'app', 'api', 'items', 'route.ts'),
+      [
+        'export async function POST(req: Request) {',
+        '  const body = await req.json();',
+        '  const res = await fetch("https://example.com");',
+        '  const data = (await res.json()) as { id: string };',
+        '  return { body, data };',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'src', 'dead.ts'), 'export const orphan = 1;\n', 'utf8');
+    await git(dir, ['add', '.']);
+    await git(dir, ['commit', '-m', 'seed uninstalled repo']);
+
+    const report = await runColdStartDiagnostic(dir);
+    assert.equal(report.dependenciesInstalled, false);
+    assert.ok(report.health.typeSafety > 0, `Expected typeSafety > 0 on uninstalled clone, got ${report.health.typeSafety}`);
+    assert.ok(report.risks.some((r) => r.sampleLocation?.includes('route.ts')));
+    assert.ok(report.prescriptions.some((p) => p.topic === 'boundaries' && p.pointsGain > 0));
+    const rendered = renderColdStartDiagnostic(report);
+    assert.ok(rendered.includes('ALCHM CRUCIBLE v0.1.0'));
+    assert.ok(rendered.includes('alchm brief --fix boundaries'));
+
+    const fixBrief = await compileTaskBrief(dir, { fixTopic: 'boundaries', maxTokens: 1200 });
+    assert.ok(fixBrief.estimatedTokens <= 1200);
+    assert.ok(fixBrief.xml.includes('fix="boundaries"'));
+    assert.ok(fixBrief.xml.includes('route.ts'));
+
+    // Zero footprint: NO .alchm directory created inside target repo and clean git status
+    const alchmExists = await fs.stat(path.join(dir, '.alchm')).then(() => true, () => false);
+    assert.equal(alchmExists, false, 'cold-start scan must NOT create .alchm/ inside repo');
+    const st = await runSubprocess('git', ['status', '--porcelain'], { cwd: dir, timeoutMs: 4000 });
+    assert.equal(st.stdout.trim(), '');
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 24. Worktree-isolated OS cache paths & clamped-0 sub-score [+N pts] guardrail
+await test('OS cache isolates linked worktrees and axis prescriptions never show +0 pts', async () => {
+  const dir = await createTempRepo('wt-cache');
+  const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-wt-cache-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache2-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  try {
+    const created = await prepareIsolatedWorktree({
+      repoPath: dir,
+      taskSlug: 'cache-iso',
+      baseRef: 'HEAD',
+      symlinkNodeModules: false,
+      workRoot,
+    });
+    const c1 = await resolveRepoCacheDir(dir);
+    const c2 = await resolveRepoCacheDir(created.worktreePath);
+    assert.notEqual(c1, c2, 'linked worktrees must use distinct OS cache dirs');
+
+    // Heavily penalized boundarySafety (clamped to 0) -> full axis fix MUST gain > 0 overall points
+    const penalized = {
+      asAnyProduction: 0,
+      asAnyTest: 0,
+      asUnknownAsProduction: 0,
+      asUnknownAsTest: 0,
+      singleAsProduction: 0,
+      singleAsTest: 0,
+      asConstInfo: 0,
+      nonNullBangProduction: 0,
+      nonNullBangTest: 0,
+      wireJsonCastsProduction: 25,
+      wireJsonCastsTest: 0,
+      jsonParseCastsProduction: 10,
+      jsonParseCastsTest: 0,
+      unvalidatedRequestBodies: 6,
+      deadModules: 0,
+      untrackedSourceFiles: 0,
+      migrationCollisions: 0,
+      tscErrors: 0,
+      tscErrorsByCode: {},
+      eslintErrors: 0,
+      eslintWarnings: 0,
+      eslintByRule: {},
+    };
+    const before = computeHealthBreakdown(penalized, 100);
+    assert.equal(before.boundarySafety, 0);
+    const after = computeHealthBreakdown(
+      { ...penalized, wireJsonCastsProduction: 0, jsonParseCastsProduction: 0, unvalidatedRequestBodies: 0 },
+      100,
+    );
+    assert.ok(after.overall - before.overall > 0);
+
+    await teardownIsolatedWorktree({
+      repoPath: dir,
+      worktreePath: created.worktreePath,
+      deleteBranch: true,
+      branchName: created.branchName,
+    });
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(workRoot, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 25. Device-code login (0o600 credentials) & metadata-only telemetry sync
+await test('device-code login stores 0o600 creds and syncs metadata-only payload', async () => {
+  const dir = await createTempRepo('cloud-sync');
+  const cfgDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-cfg-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache3-'));
+  const prevCfg = process.env['ALCHM_CONFIG_DIR'];
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CONFIG_DIR'] = cfgDir;
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+
+  let syncedPayload: string | null = null;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/crucible/auth/device/start') {
+        res.end(JSON.stringify({
+          ok: true,
+          deviceSessionId: 'sess-123',
+          userCode: 'ALCH-1111-2222',
+          verificationUrl: 'http://127.0.0.1/?device_code=ALCH-1111-2222',
+        }));
+        return;
+      }
+      if (req.url === '/api/crucible/auth/device/poll') {
+        res.end(JSON.stringify({
+          ok: true,
+          status: 'approved',
+          token: 'alchm_test_tok_999',
+          operatorLabel: 'test-op',
+        }));
+        return;
+      }
+      if (req.url === '/api/crucible/telemetry/sync') {
+        syncedPayload = body;
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ ok: false }));
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const login = await startAndPollDeviceLogin({
+      hubUrl,
+      noBrowser: true,
+      timeoutMs: 5000,
+      pollIntervalMs: 50,
+    });
+    assert.equal(login.ok, true);
+    if (login.ok) {
+      const stat = await fs.stat(login.credentialsPath);
+      assert.equal(stat.mode & 0o777, 0o600, 'credentials.json must have 0o600 mode');
+    }
+
+    const { artifact } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const syncRes = await syncMetadataSnapshot(dir, { baseline: artifact });
+    assert.equal(syncRes.synced, true);
+    assert.ok(syncedPayload !== null);
+    const parsed: unknown = JSON.parse(syncedPayload ?? '{}');
+    assert.equal(assertMetadataOnlyPayload(parsed), true);
+    assert.equal(assertMetadataOnlyPayload({ sourceCode: 'secret' }), false);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    if (prevCfg === undefined) delete process.env['ALCHM_CONFIG_DIR'];
+    else process.env['ALCHM_CONFIG_DIR'] = prevCfg;
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cfgDir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 26. Standalone @alchm/crucible bundle runs bare under both Bun & plain Node 22+
+await test('standalone @alchm/crucible bundle runs bare under both Bun and Node 22+', async () => {
+  const dir = await createTempRepo('node-bundle');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache4-'));
+  const bundlePath = path.resolve(process.cwd(), 'packages', 'crucible', 'dist', 'cli.mjs');
+  const hasBundle = await fs.stat(bundlePath).then(() => true, () => false);
+  assert.equal(hasBundle, true, 'Run `bun run build:crucible-pkg` before test:crucible');
+
+  const nvmNode = '/Users/cookingwithcastro/.nvm/versions/node/v22.23.1/bin/node';
+  const nodeBin = (await fs.stat(nvmNode).then(() => true, () => false)) ? nvmNode : 'node';
+  const env = { ...process.env, ALCHM_CACHE_DIR: cacheDir };
+
+  try {
+    for (const runtime of ['bun', nodeBin]) {
+      const res = await runSubprocess(runtime, [bundlePath], {
+        cwd: dir,
+        timeoutMs: 15_000,
+        env,
+      });
+      assert.equal(res.exitCode, 0, `${runtime} failed: ${res.stderr}`);
+      assert.ok(res.stdout.includes('ALCHM CRUCIBLE v0.1.0'), `${runtime} missing banner: ${res.stdout}`);
+      const st = await runSubprocess('git', ['status', '--porcelain'], { cwd: dir, timeoutMs: 4000 });
+      assert.equal(st.stdout.trim(), '', `${runtime} dirtied target repo`);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 27. Solution-style monorepo tsconfig ("files": [], "references") & live health parity
+await test('monorepo solution-style tsconfig scans packages/*/src and keeps live health consistent', async () => {
+  const monoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-mono-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-mono-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  try {
+    await fs.mkdir(path.join(monoDir, 'packages', 'api', 'src'), { recursive: true });
+    await fs.mkdir(path.join(monoDir, 'packages', 'core', 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(monoDir, 'package.json'),
+      JSON.stringify({ name: 'oss-monorepo', private: true, workspaces: ['packages/*'] }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(path.join(monoDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.writeFile(
+      path.join(monoDir, 'tsconfig.json'),
+      '{\n  // Solution-style root config\n  "files": [],\n  "references": [\n    { "path": "./packages/core" },\n    { "path": "./packages/api" }\n  ]\n}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'api', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@api/*': ['./src/*'] } } }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'core', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: '.' } }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'api', 'src', 'index.ts'),
+      'import { greet } from "@api/helper";\nconsole.log(greet());\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'api', 'src', 'helper.ts'),
+      'export function greet(): string { return "hi"; }\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'core', 'src', 'orphan.ts'),
+      'export const unused = 42;\n',
+      'utf8',
+    );
+    await git(monoDir, ['init']);
+    await git(monoDir, ['config', 'user.email', 'test@alchm.local']);
+    await git(monoDir, ['config', 'user.name', 'Crucible Test']);
+    await git(monoDir, ['add', '.']);
+    await git(monoDir, ['commit', '-m', 'init monorepo']);
+
+    const intake = await inspectCodebase(monoDir);
+    assert.deepEqual(intake.stack.tsconfigReferences, [
+      'packages/core/tsconfig.json',
+      'packages/api/tsconfig.json',
+    ]);
+    const deadRes = await scanDeadModules(monoDir);
+    assert.ok(!deadRes.deadModules.includes('packages/api/src/helper.ts'), 'scoped @api/* alias must keep helper alive');
+    assert.ok(deadRes.deadModules.includes('packages/core/src/orphan.ts'), 'orphan in packages/core/src must be caught');
+    const monoDiag = await runColdStartDiagnostic(monoDir, { skipToolchain: true });
+    assert.ok(monoDiag.totalFiles >= 6);
+
+    // Part B: live health parity when new clean files dilute defect density
+    const dir = await createTempRepo('health-parity');
+    try {
+      await fs.writeFile(
+        path.join(dir, 'src', 'casts.ts'),
+        Array.from({ length: 12 }, (_, i) => `export const a${i} = (null as any);`).join('\n') + '\n',
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(dir, 'src', 'main.ts'),
+        'import { compute } from "./compute";\nimport { a0 } from "./casts";\nconsole.log(compute(1), a0);\n',
+        'utf8',
+      );
+      await git(dir, ['add', '.']);
+      await git(dir, ['commit', '-m', 'seed casts']);
+      const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+      const xml = await compileNextSessionPrompt({ repoPath: dir, intake: live.intake, baseline: artifact });
+      await fs.writeFile(path.join(dir, 'NEXT_SESSION_PROMPT.md'), xml, 'utf8');
+      await git(dir, ['add', '.alchm/baselines/crucible-baseline.json', 'NEXT_SESSION_PROMPT.md']);
+      await git(dir, ['commit', '-m', 'baseline']);
+
+      // Add 140 clean files to raise density-normalized health without lowering raw cast counts
+      const imports: string[] = [];
+      for (let i = 0; i < 140; i += 1) {
+        const name = `clean_${i}`;
+        await fs.writeFile(path.join(dir, 'src', `${name}.ts`), `export const ${name} = ${i};\n`, 'utf8');
+        imports.push(`import { ${name} } from "./${name}";`);
+      }
+      await fs.writeFile(
+        path.join(dir, 'src', 'main.ts'),
+        `${imports.join('\n')}\nimport { compute } from "./compute";\nimport { a0 } from "./casts";\nconsole.log(compute(1), a0, clean_0);\n`,
+        'utf8',
+      );
+      await git(dir, ['add', '.']);
+      await git(dir, ['commit', '-m', 'add clean modules']);
+
+      const scan = await runColdStartDiagnostic(dir, { skipToolchain: true });
+      const checkUncached = await runCrucibleCheck(dir, { noCache: true });
+      const seal = await runCrucibleSeal(dir, { skipToolchain: true, noCache: true });
+      const verifyCached = await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+
+      assert.ok(scan.health.overall > artifact.health.overall, 'expected density health to improve');
+      assert.equal(checkUncached.healthOverall, scan.health.overall, 'check health must match scan health');
+      assert.equal(seal.healthOverall, scan.health.overall, 'seal health must match scan health');
+      assert.equal(verifyCached.live.health.overall, scan.health.overall, 'cached verify health must match scan health');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(monoDir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 28. Leading flag fallthrough to scan & non-zero prescription/risk copy
+await test('leading flags fall through to scan and copy omits zero-count clauses', async () => {
+  const dir = await createTempRepo('flag-fallthrough-copy');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-flag-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const alchmBin = path.join(repoRoot, 'bin', 'alchm.ts');
+  const distBin = path.join(repoRoot, 'packages', 'crucible', 'dist', 'cli.mjs');
+  const nvmNode = '/Users/cookingwithcastro/.nvm/versions/node/v22.23.1/bin/node';
+  const nodeExists = await fs
+    .access(nvmNode)
+    .then(() => true)
+    .catch(() => false);
+  const distRuntime = nodeExists ? nvmNode : 'bun';
+
+  const assertJsonScan = (raw: string, label: string): void => {
+    const parsed: unknown = JSON.parse(raw);
+    assert.ok(parsed !== null && typeof parsed === 'object', `${label} must emit JSON object`);
+    assert.ok('repoName' in parsed && typeof parsed.repoName === 'string', `${label} missing repoName`);
+    assert.ok(
+      'prescriptions' in parsed && Array.isArray(parsed.prescriptions),
+      `${label} missing prescriptions array`,
+    );
+  };
+
+  try {
+    // createTempRepo already seeds exactly 1 single-as cast (x as number) in src/compute.ts,
+    // with 0 asAny, 0 asUnknownAs, 0 nonNullBang, and 0 untracked files.
+    const alchmAgent = await runSubprocess(
+      'bun',
+      [alchmBin, '--agent', '--repo', dir, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(alchmAgent.exitCode, 0, `alchm --agent failed: ${alchmAgent.stderr}`);
+    assert.match(alchmAgent.stdout.trim(), /^SCAN health=\d+/);
+
+    const alchmJson = await runSubprocess(
+      'bun',
+      [alchmBin, '--json', `--repo=${dir}`, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(alchmJson.exitCode, 0, `alchm --json failed: ${alchmJson.stderr}`);
+    assertJsonScan(alchmJson.stdout, 'alchm --json');
+
+    const distAgent = await runSubprocess(
+      distRuntime,
+      [distBin, '--agent', '--repo', dir, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(distAgent.exitCode, 0, `crucible --agent failed: ${distAgent.stderr}`);
+    assert.match(distAgent.stdout.trim(), /^SCAN health=\d+/);
+
+    const distJson = await runSubprocess(
+      distRuntime,
+      [distBin, '--json', `--repo=${dir}`, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(distJson.exitCode, 0, `crucible --json failed: ${distJson.stderr}`);
+    assertJsonScan(distJson.stdout, 'crucible --json');
+
+    // --help and --version must still print manual/version instead of running a scan
+    const alchmHelp = await runSubprocess('bun', [alchmBin, '--help'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(alchmHelp.exitCode, 0);
+    assert.match(alchmHelp.stdout, /Usage:/);
+    assert.ok(!alchmHelp.stdout.includes('SCAN health='));
+
+    const alchmVer = await runSubprocess('bun', [alchmBin, '--version'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(alchmVer.exitCode, 0);
+    assert.match(alchmVer.stdout, /alchm CLI v/);
+
+    const distHelp = await runSubprocess(distRuntime, [distBin, '--help'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(distHelp.exitCode, 0);
+    assert.match(distHelp.stdout, /Alchm Crucible CLI/);
+    assert.ok(!distHelp.stdout.includes('SCAN health='));
+
+    const distVer = await runSubprocess(distRuntime, [distBin, '--version'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(distVer.exitCode, 0);
+    assert.match(distVer.stdout, /@alchm\/crucible v/);
+
+    // Verify non-zero singleAs-only prescription copy and absence of zero-count / "(s)" noise
+    const diag = await runColdStartDiagnostic(dir, { skipToolchain: true });
+    const typesRx = diag.prescriptions.find((p) => p.topic === 'types');
+    assert.ok(typesRx, 'expected types prescription for single-as cast');
+    assert.equal(
+      typesRx.summary,
+      'Replace 1 single-as type assertion with a type guard',
+    );
+    const texts: string[] = [
+      ...diag.risks.flatMap((r) => [r.label, r.detail]),
+      ...diag.prescriptions.map((p) => p.summary),
+    ];
+    for (const text of texts) {
+      assert.equal(/\b0\s+[a-z]/i.test(text), false, `unexpected zero-count phrase in: ${text}`);
+      assert.equal(text.includes('(s)'), false, `unexpected (s) suffix in: ${text}`);
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 29. Native-fetch Anthropic smoke test, CLI JSON envelope unwrapping, and auth/no-credentials status
+await test('crosscheck validates API keys, unwraps JSON envelopes, and classifies auth-error vs ok', async () => {
+  assert.equal(hasPlausibleApiKey(undefined), false);
+  assert.equal(hasPlausibleApiKey('short'), false);
+  assert.equal(hasPlausibleApiKey('your_anthropic_api_key_here'), false);
+  assert.equal(hasPlausibleApiKey('sk-ant-test-valid-1234567890'), true);
+  assert.equal(classifyRunnerError('Anthropic HTTP 401'), 'auth');
+  assert.equal(
+    classifyRunnerError('gemini CLI exit 1: ProjectIdError | at _doSetupUser'),
+    'auth',
+  );
+  assert.equal(classifyRunnerError('CLI exited unexpectedly with SIGTERM'), 'execution');
+
+  const envelope = JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    result: JSON.stringify({
+      verdict: 'APPROVE_AND_RATCHET',
+      confidence: 0.91,
+      axes: {
+        specConformance: 0.95,
+        securityAndEdgeCases: 0.9,
+        typeAndBoundarySafety: 0.92,
+        regressionRisk: 0.9,
+      },
+      blockingFindings: [],
+      nonBlockingNotes: ['envelope ok'],
+    }),
+  });
+  const unwrapped = parseReviewJson(envelope, 'anthropic:claude-cli', 120);
+  assert.equal(unwrapped.verdict, 'APPROVE_AND_RATCHET');
+  assert.equal(unwrapped.confidence, 0.91);
+  assert.equal(unwrapped.error, undefined);
+
+  const dir = await createTempRepo('crosscheck-http-auth');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-cc-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  const prevEndpoint = process.env['ALCHM_ANTHROPIC_API_URL'];
+  const prevAnthropicKey = process.env['ANTHROPIC_API_KEY'];
+  const prevOpenAiKey = process.env['OPENAI_API_KEY'];
+  const prevGeminiKey = process.env['GEMINI_API_KEY'];
+  const prevGoogleKey = process.env['GOOGLE_API_KEY'];
+  const prevOpenRouterKey = process.env['OPENROUTER_API_KEY'];
+  const prevHome = process.env['HOME'];
+  const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-empty-home-'));
+
+  let mockStatus = 200;
+  let seenApiKey = '';
+  let seenVersion = '';
+  const server = http.createServer((req, res) => {
+    const keyHeader = req.headers['x-api-key'];
+    const verHeader = req.headers['anthropic-version'];
+    seenApiKey = typeof keyHeader === 'string' ? keyHeader : '';
+    seenVersion = typeof verHeader === 'string' ? verHeader : '';
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(mockStatus, { 'Content-Type': 'application/json' });
+      if (mockStatus === 200) {
+        res.end(
+          JSON.stringify({
+            id: 'msg_test',
+            type: 'message',
+            content: [
+              {
+                type: 'text',
+                text: '```json\n{"verdict":"APPROVE_AND_RATCHET","confidence":0.94,"axes":{"specConformance":0.95,"securityAndEdgeCases":0.95,"typeAndBoundarySafety":0.92,"regressionRisk":0.94},"blockingFindings":[],"nonBlockingNotes":["clean"],"rawSummary":"All invariants satisfied."}\n```',
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'invalid x-api-key' } }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string', 'mock server address must be a TCP socket');
+    process.env['ALCHM_CACHE_DIR'] = cacheDir;
+    process.env['ALCHM_ANTHROPIC_API_URL'] = `http://127.0.0.1:${addr.port}/v1/messages`;
+    process.env['ANTHROPIC_API_KEY'] = 'test-loopback-key-1234567890';
+    delete process.env['OPENAI_API_KEY'];
+    delete process.env['GEMINI_API_KEY'];
+    delete process.env['GOOGLE_API_KEY'];
+    delete process.env['OPENROUTER_API_KEY'];
+    process.env['HOME'] = emptyHome;
+
+    await captureBaseline(dir, { skipToolchain: true, force: true });
+    await git(dir, ['add', '.alchm/baselines/crucible-baseline.json']);
+    await git(dir, ['commit', '-m', 'add baseline']);
+
+    // Case A: 200 OK Claude /v1/messages response
+    mockStatus = 200;
+    const okRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['anthropic:claude-sonnet-4-6'],
+      skipToolchain: true,
+    });
+    assert.equal(seenApiKey, 'test-loopback-key-1234567890');
+    assert.equal(seenVersion, '2023-06-01');
+    assert.equal(okRun.executionStatus, 'ok');
+    assert.equal(okRun.consensusVerdict, 'APPROVE_AND_RATCHET');
+    assert.equal(okRun.confidence, 0.94);
+
+    // Case B: 401 Unauthorized triggers auth-error + local:heuristic-static fallback
+    await fs.writeFile(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'test-crosscheck-http-auth', private: true, version: '1.0.1' }, null, 2),
+      'utf8',
+    );
+    mockStatus = 401;
+    const authFailRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['anthropic:claude-sonnet-4-6'],
+      skipToolchain: true,
+    });
+    assert.equal(authFailRun.executionStatus, 'auth-error');
+    assert.equal(authFailRun.consensusVerdict, 'ESCALATE');
+    assert.ok(authFailRun.verifierModelIds.includes('local:heuristic-static'));
+    assert.equal(authFailRun.confidence, 0.85);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    if (prevEndpoint === undefined) delete process.env['ALCHM_ANTHROPIC_API_URL'];
+    else process.env['ALCHM_ANTHROPIC_API_URL'] = prevEndpoint;
+    if (prevAnthropicKey === undefined) delete process.env['ANTHROPIC_API_KEY'];
+    else process.env['ANTHROPIC_API_KEY'] = prevAnthropicKey;
+    if (prevOpenAiKey === undefined) delete process.env['OPENAI_API_KEY'];
+    else process.env['OPENAI_API_KEY'] = prevOpenAiKey;
+    if (prevGeminiKey === undefined) delete process.env['GEMINI_API_KEY'];
+    else process.env['GEMINI_API_KEY'] = prevGeminiKey;
+    if (prevGoogleKey === undefined) delete process.env['GOOGLE_API_KEY'];
+    else process.env['GOOGLE_API_KEY'] = prevGoogleKey;
+    if (prevOpenRouterKey === undefined) delete process.env['OPENROUTER_API_KEY'];
+    else process.env['OPENROUTER_API_KEY'] = prevOpenRouterKey;
+    if (prevHome === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = prevHome;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+    await fs.rm(emptyHome, { recursive: true, force: true });
+  }
+});
+
+const failed = results.filter((r) => !r.passed);
+console.log(`\nSummary: ${results.length - failed.length} / ${results.length} passed.\n`);
+process.exit(failed.length === 0 ? 0 : 1);

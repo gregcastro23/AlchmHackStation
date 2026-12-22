@@ -8,6 +8,10 @@
   },
   "scripts": {
     "alchm": "bun ./bin/alchm.ts",
+    "crucible": "bun ./bin/alchm.ts crucible",
+    "verify:crucible": "bun ./bin/alchm.ts crucible verify",
+    "test:crucible": "bun scripts/test_crucible_engine.ts",
+    "build:crucible-pkg": "bun scripts/build_crucible_pkg.ts",
     "dev": "vite",
     "build": "tsc -b && vite build",
     "package": "bun run build && bun scripts/package_deploy.ts",

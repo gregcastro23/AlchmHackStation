@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "maxLowRiskLines": 150,
+  "highRiskGlobs": [
+    "src/lib/token2022Builder.ts",
+    "src/lib/discriminantFaucet.ts",
+    "src/lib/alchmVessel.ts",
+    "src/lib/workstationSecurity.ts",
+    "src/lib/mediaProvenance.ts",
+    "src/lib/all-aboard/fanout.ts"
+  ],
+  "highRiskDiffPatterns": [
+    "\\b(?:ESMS_RAW_SCALE|ExtraAccountMetaList|sol_transfer|burn_and_mint)\\b"
+  ]
+}
