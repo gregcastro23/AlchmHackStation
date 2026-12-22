@@ -344,12 +344,21 @@ async function discoverStack(repoPath: string, datalessSet: ReadonlySet<string>)
   };
 }
 
+export function extractRemoteRepoSlug(remoteUrl: string): string | null {
+  const trimmed = remoteUrl.trim().replace(/\/+$/, '');
+  if (!trimmed) return null;
+  const withoutGit = trimmed.replace(/\.git$/i, '').replace(/\/+$/, '');
+  const parts = withoutGit.split(/[/:]/).filter(Boolean);
+  const slug = parts[parts.length - 1];
+  return slug && slug.length > 0 ? slug : null;
+}
+
 export async function inspectCodebase(
   rawRepoPath: string,
   options: IntakeOptions = {},
 ): Promise<IntakeSnapshot> {
   const repoPath = path.resolve(rawRepoPath);
-  const repoName = path.basename(repoPath);
+  let repoName = path.basename(repoPath);
   const onDesktop = isInsideDesktop(repoPath);
 
   const [datalessSet, ports, gitRootRes] = await Promise.all([
@@ -362,14 +371,17 @@ export async function inspectCodebase(
   const stack = await discoverStack(repoPath, datalessSet);
 
   let branch = 'no-git';
+  let canonicalBaseBranch = 'no-git';
   let headSha = '0000000000000000000000000000000000000000';
   let defaultBaseRef = 'HEAD';
+  let primaryRepoRoot: string | null = gitRoot;
+  let isLinkedWorktree = false;
   let worktrees: WorktreeEntry[] = [];
   const dirtyTrackedFiles: string[] = [];
   const allUntracked: string[] = [];
 
   if (gitRoot) {
-    const [branchRes, headRes, wtRes, statusRes, baseRef] = await Promise.all([
+    const [branchRes, headRes, wtRes, statusRes, baseRef, remoteUrlRes, commonDirRes] = await Promise.all([
       runSubprocess('git', ['branch', '--show-current'], { cwd: gitRoot, timeoutMs: 3000 }),
       runSubprocess('git', ['rev-parse', 'HEAD'], { cwd: gitRoot, timeoutMs: 3000 }),
       runSubprocess('git', ['worktree', 'list', '--porcelain'], { cwd: gitRoot, timeoutMs: 4000 }),
@@ -378,11 +390,34 @@ export async function inspectCodebase(
         timeoutMs: 8000,
       }),
       resolveDefaultBaseRef(gitRoot),
+      runSubprocess('git', ['config', '--get', 'remote.origin.url'], { cwd: gitRoot, timeoutMs: 3000 }),
+      runSubprocess('git', ['rev-parse', '--git-common-dir'], { cwd: gitRoot, timeoutMs: 3000 }),
     ]);
 
     branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() || 'HEAD' : 'detached';
     headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : headSha;
     defaultBaseRef = baseRef;
+    canonicalBaseBranch = defaultBaseRef !== 'HEAD' ? defaultBaseRef.replace(/^origin\//, '') : branch;
+
+    let fallbackCommonRepoName: string | null = null;
+    if (commonDirRes.exitCode === 0 && commonDirRes.stdout.trim()) {
+      const absCommon = path.resolve(gitRoot, commonDirRes.stdout.trim());
+      const realCommon = await fs.realpath(absCommon).catch(() => absCommon);
+      const realGitRoot = await fs.realpath(gitRoot).catch(() => gitRoot);
+      if (path.basename(realCommon) === '.git') {
+        primaryRepoRoot = path.dirname(realCommon);
+        fallbackCommonRepoName = path.basename(primaryRepoRoot);
+      } else {
+        primaryRepoRoot = gitRoot;
+        fallbackCommonRepoName = path.basename(realCommon).replace(/\.git$/i, '');
+      }
+      isLinkedWorktree = primaryRepoRoot !== null && realGitRoot !== primaryRepoRoot;
+    }
+
+    const remoteSlug =
+      remoteUrlRes.exitCode === 0 ? extractRemoteRepoSlug(remoteUrlRes.stdout) : null;
+    repoName = remoteSlug ?? fallbackCommonRepoName ?? path.basename(repoPath);
+
     if (wtRes.exitCode === 0) {
       worktrees = parseWorktreeList(wtRes.stdout);
     }
@@ -416,6 +451,9 @@ export async function inspectCodebase(
     repoPath,
     repoName,
     gitRoot,
+    primaryRepoRoot,
+    canonicalBaseBranch,
+    isLinkedWorktree,
     branch,
     defaultBaseRef,
     headSha,

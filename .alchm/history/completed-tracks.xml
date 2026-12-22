@@ -1,6 +1,6 @@
 <completed_tracks_archive schema_version="1" repo="AlchmHackStation" track_count="1">
     <track id="phase-1" name="Phase 1: Environment &amp; Network Bindings">
       <item>`.env` configured with dedicated Solana RPCs and SpacetimeDB cloud module `cookingwithcastrollc`.</item>
-      <item>Hardware probe [scripts/check_cli_auth.ts](file:///Users/cookingwithcastro/Desktop/AlchmHackStation/scripts/check_cli_auth.ts) registered to active developer identity (`AhNRjjyhJ4dR6ZSvWyJNSpbJFbFnxhkRdUNMY31fJ3S5`).</item>
+      <item>Hardware probe [scripts/check_cli_auth.ts](scripts/check_cli_auth.ts) registered to active developer identity (`AhNRjjyhJ4dR6ZSvWyJNSpbJFbFnxhkRdUNMY31fJ3S5`).</item>
     </track>
 </completed_tracks_archive>

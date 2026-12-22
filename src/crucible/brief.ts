@@ -193,17 +193,23 @@ export async function compileTaskBrief(
     ? [...new Set((chosen.specification.match(/\b[A-Za-z_][A-Za-z0-9_]{3,}\b/g) ?? []).map((w) => w.toLowerCase()))]
     : [];
 
-  // Resolve up to 4 hotspot files
+  // Resolve up to 4 hotspot files relative to gitRoot (fallback repoPath)
+  const resolveRoot = intake.gitRoot ?? repoPath;
   const hotspotCandidates: Array<{ file: string; line: number }> = [];
   if (chosen) {
     for (const target of chosen.targetFiles) {
       if (hotspotCandidates.length >= 4) break;
-      const abs = path.join(repoPath, target);
+      if (target.startsWith('/') || target.startsWith('~')) continue;
+      const abs = path.resolve(resolveRoot, target);
+      if (!(abs === resolveRoot || abs.startsWith(resolveRoot + path.sep))) continue;
       if (!(await pathExists(abs))) continue;
       try {
         const stat = await fs.stat(abs);
         if (stat.isFile()) {
-          hotspotCandidates.push({ file: target, line: 1 });
+          hotspotCandidates.push({
+            file: path.relative(resolveRoot, abs).replace(/\\/g, '/'),
+            line: 1,
+          });
         }
       } catch {
         // Ignore unreadable target
@@ -226,7 +232,7 @@ export async function compileTaskBrief(
 
   const snippetBlocks: string[] = [];
   for (const hc of hotspotCandidates) {
-    const abs = path.join(repoPath, hc.file);
+    const abs = path.resolve(resolveRoot, hc.file);
     try {
       const content = await fs.readFile(abs, 'utf8');
       const extracted = extractSymbolSnippet(hc.file, content, hc.line, specHints);
@@ -240,7 +246,7 @@ export async function compileTaskBrief(
   }
 
   const headerLines = [
-    `<task_brief repo="${escapeXml(intake.repoName)}" branch="${escapeXml(intake.branch)}" head="${escapeXml(intake.headSha.slice(0, 8))}">`,
+    `<task_brief repo="${escapeXml(intake.repoName)}" branch="${escapeXml(intake.canonicalBaseBranch ?? intake.branch)}" head="${escapeXml(intake.headSha.slice(0, 8))}">`,
     `  <hygiene dirty="${intake.dirtyTrackedFiles.length}" untracked_src="${intake.untrackedSourceFiles.length}" occupied_ports="${occupiedPorts.join(',') || 'none'}" seal="${baseline ? baseline.sealSha256.slice(0, 12) : 'none'}" health="${baseline?.health.overall ?? 0}" />`,
     `  ${hardInvariants.replace(/\n\s*/g, ' ').slice(0, 1100)}`,
   ];

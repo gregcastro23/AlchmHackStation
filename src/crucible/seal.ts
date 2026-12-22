@@ -39,8 +39,8 @@ export async function runCrucibleSeal(
   const handoffPath = path.join(repoPath, DEFAULT_HANDOFF_FILENAME);
 
   let baseline = await readBaselineArtifact(repoPath);
-  if (!baseline) {
-    if (!options.init) {
+  if (!baseline || options.init) {
+    if (!baseline && !options.init) {
       return {
         passed: false,
         usedCleanReceipt: false,

@@ -16,6 +16,7 @@ import { runSubprocess, sanitizeSecrets } from '../src/crucible/fsWalk';
 import { scanSourceAssertions } from '../src/crucible/scanners/assertionsScanner';
 import { scanSourceWireBoundaries } from '../src/crucible/scanners/wireBoundaryScanner';
 import { scanDeadModules } from '../src/crucible/scanners/deadModuleScanner';
+import { scanToolchain } from '../src/crucible/scanners/toolchainScanner';
 import { runDiffGuard } from '../src/crucible/diffGuard';
 import { verifyScannerWitnesses } from '../src/crucible/witness';
 import {
@@ -734,7 +735,7 @@ await test('hooks export $HOME/.bun/bin, dry-run preview is non-destructive, and
     const handoffPath = path.join(dir, 'NEXT_SESSION_PROMPT.md');
     const customXml = [
       '<session_handoff version="5.1.0" date="2026-12-22">',
-      `  <metadata><repository>${dir}</repository><base_branch commit="${live.intake.headSha}">main</base_branch></metadata>`,
+      '  <metadata><repository>hooks-dryrun</repository><base_branch commit="' + live.intake.headSha + '">main</base_branch></metadata>',
       '  <boot_sequence mandatory="true"><step order="1" name="custom_boot">keep-me</step></boot_sequence>',
       '  <hard_invariants><invariant id="domain_rule" mandatory="true">keep-domain</invariant></hard_invariants>',
       '  <completed_state do_not_reaudit="true">',
@@ -770,6 +771,196 @@ await test('hooks export $HOME/.bun/bin, dry-run preview is non-destructive, and
     const elapsedMs = performance.now() - t0;
     assert.equal(cachedVerify.passed, true);
     assert.ok(elapsedMs < 150, `Expected fast receipt hit, got ${elapsedMs.toFixed(1)}ms`);
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 20. Linked worktree portability: worktree removal & simulated Linux CI checkout
+await test('handoff compiled inside linked worktree stays portable after deletion and on Linux CI path', async () => {
+  const primaryDir = await createTempRepo('portable-primary');
+  const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-portable-wt-'));
+  const ciRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'home-runner-work-'));
+  try {
+    await git(primaryDir, ['remote', 'add', 'origin', 'https://github.com/alchm/PortableRepo.git']);
+    const created = await prepareIsolatedWorktree({
+      repoPath: primaryDir,
+      taskSlug: 'crucible-v1-rollout',
+      baseRef: 'HEAD',
+      symlinkNodeModules: false,
+      workRoot,
+    });
+
+    const wtDir = created.worktreePath;
+    const { artifact, live } = await captureBaseline(wtDir, { skipToolchain: true, force: true });
+    assert.equal(artifact.repoName, 'PortableRepo');
+    assert.equal(live.intake.isLinkedWorktree, true);
+
+    const legacyHandoff = path.join(wtDir, 'NEXT_SESSION_PROMPT.md');
+    await fs.writeFile(
+      legacyHandoff,
+      [
+        '<session_handoff version="3.0.0" date="2026-12-22">',
+        `  <metadata><repository>${wtDir}</repository><base_branch commit="${live.intake.headSha}">crucible/crucible-v1-rollout</base_branch></metadata>`,
+        `  <boot_sequence mandatory="true"><step order="1">Symlink ${primaryDir}/node_modules node_modules and read ${wtDir}/package.json</step></boot_sequence>`,
+        '  <hard_invariants><invariant id="domain" mandatory="true">ok</invariant></hard_invariants>',
+        '  <completed_state do_not_reaudit="true">',
+        `    <track id="t1" name="T1"><item>Edited [compute.ts](file://${wtDir}/src/compute.ts)</item></track>`,
+        '  </completed_state>',
+        '  <next_horizon_backlog priority_ordered="true">',
+        '    <objective id="PORT-1" priority="P1" order="1" name="Portable"><target_files>src/compute.ts</target_files><specification>keep</specification></objective>',
+        '  </next_horizon_backlog>',
+        '  <verification_gates mandatory_before_commit="true"><gate order="1">ok</gate></verification_gates>',
+        '</session_handoff>',
+      ].join('\n'),
+      'utf8',
+    );
+    const compiled = await compileNextSessionPrompt({
+      repoPath: wtDir,
+      intake: live.intake,
+      baseline: artifact,
+      existingHandoffPath: legacyHandoff,
+    });
+    assert.ok(compiled.includes('<repository>PortableRepo</repository>'));
+    assert.ok(!compiled.includes('/Users/'));
+    assert.ok(!compiled.includes('/home/'));
+    assert.ok(!compiled.includes('crucible-v1-rollout'));
+    assert.ok(compiled.includes('(src/compute.ts)'));
+    assert.ok(!compiled.includes('ln -s node_modules node_modules'));
+
+    await fs.writeFile(legacyHandoff, compiled, 'utf8');
+    await git(wtDir, ['add', '.alchm/baselines/crucible-baseline.json', 'NEXT_SESSION_PROMPT.md']);
+    await git(wtDir, ['commit', '-m', 'portable baseline and handoff']);
+    await git(primaryDir, ['merge', '--ff-only', created.branchName]);
+
+    // Delete the linked worktree completely
+    await teardownIsolatedWorktree({
+      repoPath: primaryDir,
+      worktreePath: wtDir,
+      deleteBranch: true,
+      branchName: created.branchName,
+    });
+
+    // Verify in primary repo after worktree deletion -> 0 STALE_PATH
+    const primaryVerify = await verifyNextSessionPrompt(primaryDir);
+    assert.equal(primaryVerify.passed, true, JSON.stringify(primaryVerify.issues));
+
+    // Simulate Linux CI checkout path (/home/runner/work/PortableRepo)
+    const ciRepo = path.join(ciRoot, 'PortableRepo');
+    await fs.cp(primaryDir, ciRepo, { recursive: true });
+    const ciVerify = await verifyNextSessionPrompt(ciRepo);
+    assert.equal(ciVerify.passed, true, JSON.stringify(ciVerify.issues));
+
+    // Injecting missing repo-relative target OR /home/runner/ path MUST fail STALE_PATH
+    const leaked = compiled
+      .replace('<target_files>src/compute.ts</target_files>', '<target_files>src/ghost-missing.ts</target_files>')
+      .replace('<runtime_policy>', '<runtime_policy>/home/runner/leak.ts ');
+    await fs.writeFile(path.join(ciRepo, 'NEXT_SESSION_PROMPT.md'), leaked, 'utf8');
+    const badVerify = await verifyNextSessionPrompt(ciRepo);
+    assert.equal(badVerify.passed, false);
+    assert.ok(badVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === 'src/ghost-missing.ts'));
+    assert.ok(badVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === '/home/runner/leak.ts'));
+  } finally {
+    await fs.rm(primaryDir, { recursive: true, force: true });
+    await fs.rm(workRoot, { recursive: true, force: true });
+    await fs.rm(ciRoot, { recursive: true, force: true });
+  }
+});
+
+// 21. Crucible v1.1.1 calibration: tsconfig paths/exclude, "use server", wire/jsonParse split, migration floor+allowlist
+await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and migration floor/allowlist', async () => {
+  const dir = await createTempRepo('calibration');
+  try {
+    await fs.mkdir(path.join(dir, 'src', 'dir'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'src', 'pages'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'src', 'actions'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'sandbox'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'database', 'init'), { recursive: true });
+
+    await fs.writeFile(
+      path.join(dir, 'tsconfig.json'),
+      JSON.stringify({
+        compilerOptions: { baseUrl: '.', paths: { '@/*': ['./src/*'] } },
+        exclude: ['**/* 2/**', 'sandbox/**'],
+      }),
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'src', 'dir', 'index.ts'), 'export const idx = 1;\n', 'utf8');
+    await fs.writeFile(
+      path.join(dir, 'src', 'actions', 'usedAction.ts'),
+      '"use server";\nexport const usedAction = () => 1;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'actions', 'orphanAction.ts'),
+      '"use server";\nexport const orphanAction = () => 2;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'pages', 'about.tsx'),
+      'import { idx } from "@/dir";\nimport { usedAction } from "@/actions/usedAction";\nexport default () => idx + usedAction();\n',
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'sandbox', 'ignored.ts'), 'export const x = 1;\n', 'utf8');
+
+    const deadRes = await scanDeadModules(dir);
+    assert.ok(!deadRes.deadModules.includes('src/dir/index.ts'), 'directory index import via @/ must resolve');
+    assert.ok(!deadRes.deadModules.includes('src/actions/usedAction.ts'), 'imported use server action must be alive');
+    assert.ok(!deadRes.deadModules.includes('src/pages/about.tsx'), 'Next.js pages route must be a root');
+    assert.ok(deadRes.deadModules.includes('src/actions/orphanAction.ts'), 'unreferenced use server action must stay dead');
+
+    // Wire boundary split: JSON.parse(await res.text()) as T => bare_response_json_cast (wireJson)
+    const boundarySrc = [
+      'export async function load(raw: string) {',
+      '  const res = await fetch("/x");',
+      '  const bypass = JSON.parse(await res.text()) as { ok: boolean };',
+      '  const local = JSON.parse(raw) as { id: number };',
+      '  return { bypass, local };',
+      '}',
+    ].join('\n');
+    const bViolations = scanSourceWireBoundaries('src/loader.ts', boundarySrc);
+    assert.ok(bViolations.some((v) => v.kind === 'bare_response_json_cast'));
+    assert.ok(bViolations.some((v) => v.kind === 'json_parse_cast'));
+
+    // diffGuard blocks +1 json_parse_cast too
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  const obj = JSON.parse(String(x)) as { n: number };\n  return (x as number) + obj.n;\n}\n',
+      'utf8',
+    );
+    const guardRes = await runDiffGuard(dir, { baseRef: 'HEAD' });
+    assert.equal(guardRes.passed, false);
+    assert.ok(guardRes.violations.some((v) => v.kind === 'json_parse_cast'));
+
+    // Migration floor + allowlist + frozen pre-floor count
+    await fs.mkdir(path.join(dir, '.alchm'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, '.alchm', 'config.json'),
+      JSON.stringify({
+        schemaVersion: 1,
+        migrationUniquePrefixFloor: 105,
+        migrationLegacyAllowlist: ['19-a.sql', '19-b.sql'],
+        migrationFrozenPreFloorCount: 2,
+      }),
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'database', 'init', '19-a.sql'), '-- a\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'database', 'init', '19-b.sql'), '-- b\n', 'utf8');
+    await fs.writeFile(path.join(dir, 'database', 'init', '105-x.sql'), '-- x\n', 'utf8');
+    const intakeBase = await inspectCodebase(dir);
+    const okMig = await scanToolchain(dir, intakeBase, { skipToolchain: true });
+    assert.equal(okMig.migrations.duplicatePrefixes.length, 0);
+
+    // Adding new file below floor (<105) MUST fail even without colliding
+    await fs.writeFile(path.join(dir, 'database', 'init', '042-hotfix.sql'), '-- sneaky\n', 'utf8');
+    const badPreFloor = await scanToolchain(dir, intakeBase, { skipToolchain: true });
+    assert.ok(badPreFloor.migrations.duplicatePrefixes.length > 0);
+    await fs.unlink(path.join(dir, 'database', 'init', '042-hotfix.sql'));
+
+    // Duplicate >= 105 MUST fail
+    await fs.writeFile(path.join(dir, 'database', 'init', '105-y.sql'), '-- dup\n', 'utf8');
+    const badDup = await scanToolchain(dir, intakeBase, { skipToolchain: true });
+    assert.ok(badDup.migrations.duplicatePrefixes.some((d) => d.prefix === '105'));
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

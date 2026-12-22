@@ -4,6 +4,7 @@ import ts from 'typescript';
 import type { DeadModuleScanResult } from '../types';
 import {
   getString,
+  getStringArray,
   isRecord,
   isTestFile,
   mapWithConcurrency,
@@ -12,6 +13,7 @@ import {
   pathExists,
   walkRepoFiles,
 } from '../fsWalk';
+import { loadCrucibleRepoConfig, matchesGlobList } from '../riskPolicy';
 
 const MODULE_EXTENSIONS: ReadonlySet<string> = new Set([
   '.ts',
@@ -36,8 +38,23 @@ const RESOLVE_EXT_CANDIDATES = [
   '.cjs',
   '/index.ts',
   '/index.tsx',
+  '/index.mts',
+  '/index.cts',
   '/index.js',
   '/index.jsx',
+  '/index.mjs',
+  '/index.cjs',
+];
+
+const CORE_REFERRER_ROOTS = [
+  'src/',
+  'scripts/',
+  'bin/',
+  'tests/',
+  '__tests__/',
+  '.storybook/',
+  'app/',
+  'pages/',
 ];
 
 interface AliasRule {
@@ -46,37 +63,60 @@ interface AliasRule {
   targets: string[];
 }
 
-function stripJsonComments(raw: string): string {
-  return raw
-    .replace(/\/\*[\s\S]*?\*\//g, '')
-    .replace(/(^|[^:])\/\/.*$/gm, '$1')
-    .replace(/,\s*([}\]])/g, '$1');
+export interface TsconfigGraphConfig {
+  baseUrl: string;
+  aliases: AliasRule[];
+  excludeGlobs: string[];
+  hasProjectReferences: boolean;
 }
 
-async function loadTsconfigAliases(
+export async function loadTsconfigGraphConfig(
   repoPath: string,
   datalessSet: ReadonlySet<string>,
-): Promise<{ baseUrl: string; aliases: AliasRule[] }> {
+): Promise<TsconfigGraphConfig> {
   let baseUrl = '';
   const aliases: AliasRule[] = [];
+  const excludeGlobs: string[] = [];
+  let hasProjectReferences = false;
 
   for (const cfgName of ['tsconfig.json', 'tsconfig.app.json']) {
     if (datalessSet.has(cfgName)) continue;
     const cfgPath = path.join(repoPath, cfgName);
     if (!(await pathExists(cfgPath))) continue;
     try {
-      const cleaned = stripJsonComments(await fs.readFile(cfgPath, 'utf8'));
-      const parsed = parseJsonUnknown(cleaned);
+      const rawText = await fs.readFile(cfgPath, 'utf8');
+      const parsedResult = ts.parseConfigFileTextToJson(cfgName, rawText);
+      const parsed: unknown = parsedResult.config;
       if (!isRecord(parsed)) continue;
+
+      const refs = parsed['references'];
+      const cfgHasRefs = Array.isArray(refs) && refs.length > 0;
+      if (cfgName === 'tsconfig.json') {
+        hasProjectReferences = cfgHasRefs;
+        // Only apply root tsconfig exclude globs repo-wide when it is NOT a solution-style references file
+        if (!cfgHasRefs) {
+          for (const glob of getStringArray(parsed, 'exclude')) {
+            if (glob && glob !== 'node_modules') {
+              excludeGlobs.push(glob);
+            }
+          }
+        }
+      }
+
       const co = parsed['compilerOptions'];
       if (!isRecord(co)) continue;
       const cfgBase = getString(co, 'baseUrl');
-      if (cfgBase) baseUrl = cfgBase;
+      if (cfgBase && !baseUrl) {
+        const cleanBase = cfgBase.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+        baseUrl = cleanBase === '.' ? '' : cleanBase;
+      }
       const pathsObj = co['paths'];
       if (isRecord(pathsObj)) {
         for (const [pattern, targetList] of Object.entries(pathsObj)) {
           if (!Array.isArray(targetList)) continue;
-          const targets = targetList.filter((t): t is string => typeof t === 'string');
+          const targets = targetList
+            .filter((t): t is string => typeof t === 'string')
+            .map((t) => t.replace(/\\/g, '/').replace(/^\.\//, ''));
           const starIdx = pattern.indexOf('*');
           if (starIdx === -1) {
             aliases.push({ prefix: pattern, suffix: '', targets });
@@ -94,10 +134,22 @@ async function loadTsconfigAliases(
     }
   }
 
-  return { baseUrl, aliases };
+  return { baseUrl, aliases, excludeGlobs, hasProjectReferences };
 }
 
-function extractModuleSpecifiers(relPath: string, content: string): string[] {
+function extractModuleSpecifiers(
+  relPath: string,
+  content: string,
+): { specifiers: string[]; templatePrefixes: string[] } {
+  const pre = ts.preProcessFile(content, true, true);
+  const specSet = new Set<string>();
+  for (const imp of pre.importedFiles) {
+    if (imp.fileName) specSet.add(imp.fileName);
+  }
+  for (const ref of pre.referencedFiles) {
+    if (ref.fileName) specSet.add(ref.fileName);
+  }
+
   const scriptKind =
     relPath.endsWith('.tsx') || relPath.endsWith('.jsx')
       ? ts.ScriptKind.TSX
@@ -105,40 +157,54 @@ function extractModuleSpecifiers(relPath: string, content: string): string[] {
         ? ts.ScriptKind.TS
         : ts.ScriptKind.JS;
   const sf = ts.createSourceFile(relPath, content, ts.ScriptTarget.Latest, true, scriptKind);
-  const specifiers: string[] = [];
+  const templatePrefixes: string[] = [];
 
   const visit = (node: ts.Node): void => {
     if (ts.isImportDeclaration(node) && ts.isStringLiteral(node.moduleSpecifier)) {
-      specifiers.push(node.moduleSpecifier.text);
+      specSet.add(node.moduleSpecifier.text);
     } else if (
       ts.isExportDeclaration(node) &&
       node.moduleSpecifier &&
       ts.isStringLiteral(node.moduleSpecifier)
     ) {
-      specifiers.push(node.moduleSpecifier.text);
+      specSet.add(node.moduleSpecifier.text);
     } else if (ts.isCallExpression(node) && node.arguments.length >= 1) {
       const arg = node.arguments[0];
-      if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
-        if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
-          specifiers.push(arg.text);
-        } else if (ts.isIdentifier(node.expression) && node.expression.text === 'require') {
-          specifiers.push(arg.text);
+      if (node.expression.kind === ts.SyntaxKind.ImportKeyword) {
+        if (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg)) {
+          specSet.add(arg.text);
+        } else if (ts.isTemplateExpression(arg)) {
+          const headText = arg.head.text;
+          const lastSlash = headText.lastIndexOf('/');
+          if (lastSlash >= 0) {
+            templatePrefixes.push(headText.slice(0, lastSlash));
+          }
         }
+      } else if (
+        ts.isIdentifier(node.expression) &&
+        node.expression.text === 'require' &&
+        (ts.isStringLiteral(arg) || ts.isNoSubstitutionTemplateLiteral(arg))
+      ) {
+        specSet.add(arg.text);
       }
     }
     ts.forEachChild(node, visit);
   };
 
   visit(sf);
-  return specifiers;
+  return { specifiers: [...specSet], templatePrefixes };
 }
 
 function resolveCandidate(
   rawCandidate: string,
   allFilesSet: ReadonlySet<string>,
 ): string | null {
-  const clean = rawCandidate.replace(/\\/g, '/').replace(/^\.\//, '');
-  // Try exact + extension swap (for TS `foo.js` -> `foo.ts`)
+  const clean = rawCandidate
+    .replace(/\\/g, '/')
+    .replace(/^\.\//, '')
+    .replace(/\/+$/, '');
+  if (!clean) return null;
+  // Try exact + extension + directory index resolution
   for (const ext of RESOLVE_EXT_CANDIDATES) {
     const attempt = clean + ext;
     if (allFilesSet.has(attempt)) return attempt;
@@ -152,6 +218,49 @@ function resolveCandidate(
   return null;
 }
 
+function resolveDirectoryPrefix(
+  fromRel: string,
+  rawPrefix: string,
+  baseUrl: string,
+  aliases: readonly AliasRule[],
+): string[] {
+  const cleaned = rawPrefix.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!cleaned) return [];
+  const results: string[] = [];
+
+  if (cleaned.startsWith('.')) {
+    const joined = path.posix
+      .normalize(path.posix.join(path.posix.dirname(fromRel), cleaned))
+      .replace(/\/+$/, '');
+    if (joined) results.push(joined);
+    return results;
+  }
+
+  for (const rule of aliases) {
+    if (rule.prefix && cleaned.startsWith(rule.prefix)) {
+      const wildcard = cleaned.slice(rule.prefix.length);
+      for (const target of rule.targets) {
+        const replaced = target.includes('*') ? target.replace('*', wildcard) : target;
+        const joined = (
+          baseUrl
+            ? path.posix.normalize(path.posix.join(baseUrl, replaced))
+            : path.posix.normalize(replaced)
+        ).replace(/\/+$/, '');
+        if (joined) results.push(joined);
+      }
+    }
+  }
+
+  if (baseUrl) {
+    const joined = path.posix
+      .normalize(path.posix.join(baseUrl, cleaned))
+      .replace(/\/+$/, '');
+    if (joined) results.push(joined);
+  }
+
+  return results;
+}
+
 function resolveImportSpecifier(
   fromRel: string,
   specifier: string,
@@ -163,14 +272,20 @@ function resolveImportSpecifier(
     return null;
   }
 
-  if (specifier.startsWith('.')) {
-    const joined = path.posix.normalize(path.posix.join(path.posix.dirname(fromRel), specifier));
+  const normalizedSpec = specifier.replace(/\\/g, '/').replace(/\/+$/, '');
+  if (!normalizedSpec) return null;
+
+  if (normalizedSpec.startsWith('.')) {
+    const joined = path.posix.normalize(
+      path.posix.join(path.posix.dirname(fromRel), normalizedSpec),
+    );
     return resolveCandidate(joined, allFilesSet);
   }
 
   for (const rule of aliases) {
-    if (specifier.startsWith(rule.prefix) && specifier.endsWith(rule.suffix)) {
-      const wildcard = specifier.slice(rule.prefix.length, specifier.length - rule.suffix.length);
+    if (normalizedSpec.startsWith(rule.prefix) && normalizedSpec.endsWith(rule.suffix)) {
+      const endOffset = rule.suffix.length > 0 ? normalizedSpec.length - rule.suffix.length : normalizedSpec.length;
+      const wildcard = normalizedSpec.slice(rule.prefix.length, endOffset);
       for (const target of rule.targets) {
         const replaced = target.includes('*') ? target.replace('*', wildcard) : target;
         const joined = baseUrl
@@ -183,8 +298,16 @@ function resolveImportSpecifier(
   }
 
   if (baseUrl) {
-    const resolved = resolveCandidate(path.posix.normalize(path.posix.join(baseUrl, specifier)), allFilesSet);
+    const resolved = resolveCandidate(
+      path.posix.normalize(path.posix.join(baseUrl, normalizedSpec)),
+      allFilesSet,
+    );
     if (resolved) return resolved;
+  }
+
+  // Fallback for bare repo-relative specifiers (e.g. `src/foo/bar`)
+  if (normalizedSpec.startsWith('src/')) {
+    return resolveCandidate(normalizedSpec, allFilesSet);
   }
 
   return null;
@@ -192,34 +315,38 @@ function resolveImportSpecifier(
 
 function isStaticEntrySeed(relPath: string): boolean {
   const norm = relPath.replace(/\\/g, '/');
+  // Ambient declaration files are loaded unconditionally by tsc; anything they import is alive
+  if (norm.endsWith('.d.ts')) return true;
   if (isTestFile(norm)) return true;
   if (
     norm.startsWith('bin/') ||
     norm.startsWith('scripts/') ||
-    norm.startsWith('apps/')
+    norm.startsWith('apps/') ||
+    norm.startsWith('.storybook/') ||
+    norm.startsWith('tests/') ||
+    norm.startsWith('__tests__/')
   ) {
     return true;
   }
-  if (/^(?:vite|eslint|next|tailwind|postcss|vitest|jest)\.config\.[cm]?[jt]s$/i.test(norm)) {
+  if (/^(?:vite|eslint|next|tailwind|postcss|vitest|jest|playwright)\.config\.[cm]?[jt]s$/i.test(norm)) {
     return true;
   }
   if (/^src\/(?:main|index|polyfill-entry|[^/]+-main)\.[cm]?[jt]sx?$/i.test(norm)) {
     return true;
   }
-  if (/^src\/middleware\.[cm]?[jt]s$/i.test(norm)) return true;
-  // Next.js App Router conventions
+  // Next.js root conventions: middleware, instrumentation, pages router
+  if (/^(?:src\/)?(?:middleware|instrumentation)\.[cm]?[jt]sx?$/i.test(norm)) return true;
+  if (/^(?:src\/)?pages\/.*\.[cm]?[jt]sx?$/i.test(norm)) return true;
+  // Next.js App Router conventions (DO NOT blindly seed "use server" action files!)
   if (
-    /(?:^|\/)app\/.*(?:page|layout|route|loading|error|global-error|not-found|template|default|instrumentation|opengraph-image|icon|sitemap|robots)\.[cm]?[jt]sx?$/i.test(
+    /(?:^|\/)app\/(?:.*\/)?(?:page|layout|route|loading|error|global-error|not-found|template|default|opengraph-image|twitter-image|icon|apple-icon|sitemap|robots|manifest)\.[cm]?[jt]sx?$/i.test(
       norm,
     )
   ) {
     return true;
   }
-  // Vite plugins & CLI entrypoints
+  // CLI entrypoints
   if (/^src\/cli\//.test(norm)) return true;
-  if (/^src\/crucible\//.test(norm) && !norm.includes('/__tests__/')) {
-    return false;
-  }
   return false;
 }
 
@@ -259,23 +386,42 @@ export async function scanDeadModules(
   repoPath: string,
   options: ScanDeadModuleOptions = {},
 ): Promise<DeadModuleScanResult> {
-  const allCodeFiles = await walkRepoFiles(repoPath, {
-    extensions: MODULE_EXTENSIONS,
-    datalessSet: options.datalessSet,
+  const datalessSet = options.datalessSet ?? new Set<string>();
+  const [rawCodeFiles, tsconfig, repoConfig] = await Promise.all([
+    walkRepoFiles(repoPath, {
+      extensions: MODULE_EXTENSIONS,
+      datalessSet,
+    }),
+    loadTsconfigGraphConfig(repoPath, datalessSet),
+    loadCrucibleRepoConfig(repoPath),
+  ]);
+
+  const userExcludeGlobs = repoConfig.deadModules.excludeGlobs;
+  const userEntryGlobs = repoConfig.deadModules.entryGlobs;
+
+  // Keep .d.ts files as referrers/seeds (never as dead candidates).
+  // Skip files matched by repo-configured excludeGlobs, or non-core files matched by root tsconfig exclude.
+  const codeFiles = rawCodeFiles.filter((f) => {
+    if (matchesGlobList(f, userExcludeGlobs)) return false;
+    const isCoreRoot = CORE_REFERRER_ROOTS.some((prefix) => f.startsWith(prefix));
+    if (!isCoreRoot && matchesGlobList(f, tsconfig.excludeGlobs)) return false;
+    return true;
   });
-  const codeFiles = allCodeFiles.filter((f) => !f.endsWith('.d.ts'));
+
   const allFilesSet = new Set<string>(codeFiles);
-  const { baseUrl, aliases } = await loadTsconfigAliases(repoPath, options.datalessSet ?? new Set());
+  const { baseUrl, aliases } = tsconfig;
 
   const seeds = new Set<string>();
   for (const file of codeFiles) {
-    if (isStaticEntrySeed(file)) seeds.add(file);
+    if (isStaticEntrySeed(file) || matchesGlobList(file, userEntryGlobs)) {
+      seeds.add(file);
+    }
   }
 
   // Seed from HTML entrypoints
   const htmlFiles = await walkRepoFiles(repoPath, {
     extensions: new Set(['.html']),
-    datalessSet: options.datalessSet,
+    datalessSet,
     maxFiles: 100,
   });
   for (const htmlRel of htmlFiles) {
@@ -290,7 +436,7 @@ export async function scanDeadModules(
     }
   }
 
-  // Seed from package.json bin/main/module/exports
+  // Seed from package.json bin/main/module/exports AND scripts command file paths
   const pkgPath = path.join(repoPath, 'package.json');
   if (await pathExists(pkgPath)) {
     try {
@@ -304,6 +450,20 @@ export async function scanDeadModules(
           const resolved = resolveCandidate(entry, allFilesSet);
           if (resolved) seeds.add(resolved);
         }
+        const scriptsObj = parsed['scripts'];
+        if (isRecord(scriptsObj)) {
+          const scriptPathRe = /(?:^|\s|['"])(?:\.\/)?((?:src|scripts|bin)\/[\w./-]+\.[cm]?[jt]sx?)\b/g;
+          for (const cmd of Object.values(scriptsObj)) {
+            if (typeof cmd !== 'string') continue;
+            let sm: RegExpExecArray | null = scriptPathRe.exec(cmd);
+            while (sm) {
+              const resolved = resolveCandidate(sm[1], allFilesSet);
+              if (resolved) seeds.add(resolved);
+              sm = scriptPathRe.exec(cmd);
+            }
+            scriptPathRe.lastIndex = 0;
+          }
+        }
       }
     } catch {
       // Ignore malformed package.json
@@ -312,20 +472,41 @@ export async function scanDeadModules(
 
   // Build adjacency graph with bounded concurrency
   const adjacency = new Map<string, string[]>();
+  const pinnedDirPrefixes = new Set<string>();
+
   await mapWithConcurrency(codeFiles, MAX_FILE_CONCURRENCY, async (relPath) => {
     try {
       const content = await fs.readFile(path.join(repoPath, relPath), 'utf8');
-      const specifiers = extractModuleSpecifiers(relPath, content);
+      const { specifiers, templatePrefixes } = extractModuleSpecifiers(relPath, content);
       const deps: string[] = [];
       for (const spec of specifiers) {
         const resolved = resolveImportSpecifier(relPath, spec, allFilesSet, baseUrl, aliases);
         if (resolved) deps.push(resolved);
+      }
+      for (const rawPrefix of templatePrefixes) {
+        const resolvedDirs = resolveDirectoryPrefix(relPath, rawPrefix, baseUrl, aliases);
+        for (const dir of resolvedDirs) {
+          if (dir.startsWith('src/')) pinnedDirPrefixes.add(dir);
+        }
       }
       adjacency.set(relPath, deps);
     } catch {
       adjacency.set(relPath, []);
     }
   });
+
+  // Pin candidate modules under literal directory prefixes of dynamic template imports
+  if (pinnedDirPrefixes.size > 0) {
+    for (const file of codeFiles) {
+      if (!file.startsWith('src/') || file.endsWith('.d.ts')) continue;
+      for (const dir of pinnedDirPrefixes) {
+        if (file.startsWith(`${dir}/`)) {
+          seeds.add(file);
+          break;
+        }
+      }
+    }
+  }
 
   // BFS reachability from seeds
   const reachable = new Set<string>();
@@ -346,7 +527,16 @@ export async function scanDeadModules(
   }
 
   const deadModules = codeFiles
-    .filter((file) => file.startsWith('src/') && !isTestFile(file) && !reachable.has(file))
+    .filter(
+      (file) =>
+        file.startsWith('src/') &&
+        !file.endsWith('.d.ts') &&
+        !isTestFile(file) &&
+        !matchesGlobList(file, tsconfig.excludeGlobs) &&
+        !matchesGlobList(file, userExcludeGlobs) &&
+        !seeds.has(file) &&
+        !reachable.has(file),
+    )
     .sort((a, b) => a.localeCompare(b));
 
   return {

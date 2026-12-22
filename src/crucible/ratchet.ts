@@ -42,8 +42,10 @@ export const RATCHETED_NUMERIC_KEYS: ReadonlyArray<keyof Omit<CrucibleMetricsPay
   'singleAsTest',
   'nonNullBangProduction',
   'nonNullBangTest',
-  'bareJsonCastsProduction',
-  'bareJsonCastsTest',
+  'wireJsonCastsProduction',
+  'wireJsonCastsTest',
+  'jsonParseCastsProduction',
+  'jsonParseCastsTest',
   'unvalidatedRequestBodies',
   'deadModules',
   'untrackedSourceFiles',
@@ -57,22 +59,29 @@ export function computeBaselineSeal(metrics: CrucibleMetricsPayload): string {
   return computeSha256Hex(canonicalizeJson(metrics));
 }
 
-export function computeHealthBreakdown(metrics: CrucibleMetricsPayload): HealthBreakdown {
+export function computeHealthBreakdown(
+  metrics: CrucibleMetricsPayload,
+  productionFilesCount = 100,
+): HealthBreakdown {
   const clamp = (n: number): number => Math.max(0, Math.min(100, Math.round(n)));
+  const normDenom = Math.max(100, productionFilesCount) / 100;
 
   const typeSafety = clamp(
     100 -
       metrics.tscErrors * 10 -
-      metrics.asAnyProduction * 2 -
-      metrics.asUnknownAsProduction * 3 -
-      metrics.singleAsProduction * 0.2 -
-      metrics.nonNullBangProduction * 0.5,
+      (metrics.asAnyProduction / normDenom) * 2 -
+      (metrics.asUnknownAsProduction / normDenom) * 2.5 -
+      (metrics.singleAsProduction / normDenom) * 0.15 -
+      (metrics.nonNullBangProduction / normDenom) * 0.4,
   );
   const lintHygiene = clamp(
     100 - metrics.eslintErrors * 8 - metrics.eslintWarnings * 0.35,
   );
   const boundarySafety = clamp(
-    100 - metrics.bareJsonCastsProduction * 5 - metrics.unvalidatedRequestBodies * 8,
+    100 -
+      (metrics.wireJsonCastsProduction / normDenom) * 6 -
+      (metrics.jsonParseCastsProduction / normDenom) * 1.5 -
+      metrics.unvalidatedRequestBodies * 8,
   );
   const architecture = clamp(
     100 - metrics.deadModules * 4 - metrics.migrationCollisions * 15,
@@ -136,8 +145,18 @@ export function parseBaselineArtifact(raw: unknown): CrucibleBaselineArtifact | 
     asConstInfo: reqNum(metricsObj, 'asConstInfo'),
     nonNullBangProduction: reqNum(metricsObj, 'nonNullBangProduction'),
     nonNullBangTest: reqNum(metricsObj, 'nonNullBangTest'),
-    bareJsonCastsProduction: reqNum(metricsObj, 'bareJsonCastsProduction'),
-    bareJsonCastsTest: reqNum(metricsObj, 'bareJsonCastsTest'),
+    wireJsonCastsProduction:
+      getNumber(metricsObj, 'wireJsonCastsProduction') ??
+      reqNum(metricsObj, 'bareJsonCastsProduction'),
+    wireJsonCastsTest:
+      getNumber(metricsObj, 'wireJsonCastsTest') ??
+      reqNum(metricsObj, 'bareJsonCastsTest'),
+    jsonParseCastsProduction:
+      getNumber(metricsObj, 'jsonParseCastsProduction') ??
+      (getNumber(metricsObj, 'bareJsonCastsProduction') !== null ? 0 : -1),
+    jsonParseCastsTest:
+      getNumber(metricsObj, 'jsonParseCastsTest') ??
+      (getNumber(metricsObj, 'bareJsonCastsTest') !== null ? 0 : -1),
     unvalidatedRequestBodies: reqNum(metricsObj, 'unvalidatedRequestBodies'),
     deadModules: reqNum(metricsObj, 'deadModules'),
     untrackedSourceFiles: reqNum(metricsObj, 'untrackedSourceFiles'),
@@ -238,8 +257,10 @@ export async function runLiveScan(
     asConstInfo: assertions.asConst.total,
     nonNullBangProduction: assertions.nonNullBang.production,
     nonNullBangTest: assertions.nonNullBang.test,
-    bareJsonCastsProduction: wireBoundary.bareJsonCasts.production,
-    bareJsonCastsTest: wireBoundary.bareJsonCasts.test,
+    wireJsonCastsProduction: wireBoundary.wireJsonCasts.production,
+    wireJsonCastsTest: wireBoundary.wireJsonCasts.test,
+    jsonParseCastsProduction: wireBoundary.jsonParseCasts.production,
+    jsonParseCastsTest: wireBoundary.jsonParseCasts.test,
     unvalidatedRequestBodies: wireBoundary.unvalidatedRequestBodies.production,
     deadModules: deadModules.deadCount,
     untrackedSourceFiles: intake.untrackedSourceFiles.length,
@@ -251,7 +272,7 @@ export async function runLiveScan(
     eslintByRule: toolchain.eslint.byRule,
   };
 
-  const health = computeHealthBreakdown(metrics);
+  const health = computeHealthBreakdown(metrics, assertions.productionFilesScanned);
 
   return {
     intake,
@@ -283,7 +304,7 @@ export function buildBaselineArtifact(live: LiveScanReport): CrucibleBaselineArt
     engine: 'alchm-crucible',
     repoName: live.intake.repoName,
     headSha: live.intake.headSha,
-    branch: live.intake.branch,
+    branch: live.intake.canonicalBaseBranch ?? live.intake.branch,
     updatedAt: new Date().toISOString(),
     sealSha256: computeBaselineSeal(normalizedMetrics),
     health: live.health,
@@ -474,6 +495,7 @@ export async function verifyAgainstBaseline(
           intake,
           assertions: {
             filesScanned: 0,
+            productionFilesScanned: 0,
             asAny: zeroSplit,
             asUnknownAs: zeroSplit,
             singleAs: zeroSplit,
@@ -484,6 +506,8 @@ export async function verifyAgainstBaseline(
           },
           wireBoundary: {
             filesScanned: 0,
+            wireJsonCasts: zeroSplit,
+            jsonParseCasts: zeroSplit,
             bareJsonCasts: zeroSplit,
             unvalidatedRequestBodies: zeroSplit,
             violations: [],

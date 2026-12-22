@@ -220,7 +220,9 @@ export async function verifyScannerWitnesses(
       '  const body = await req.json();',
       '  const res = await fetch("https://example.com");',
       '  const data = (await res.json()) as { id: string };',
-      '  return { body, data };',
+      '  const bypass = JSON.parse(await res.text()) as { bypass: boolean };',
+      '  const parsed = JSON.parse("{\\"a\\":1}") as { a: number };',
+      '  return { body, data, bypass, parsed };',
       '}',
     ].join('\n');
     const clean = [
@@ -232,9 +234,10 @@ export async function verifyScannerWitnesses(
     ].join('\n');
     const badRes = scanSourceWireBoundaries('src/app/api/demo/route.ts', mutant);
     const cleanRes = scanSourceWireBoundaries('src/app/api/demo/route.ts', clean);
-    const caughtCast = badRes.some((v) => v.kind === 'bare_response_json_cast');
+    const wireCastCount = badRes.filter((v) => v.kind === 'bare_response_json_cast').length;
+    const caughtJsonParse = badRes.some((v) => v.kind === 'json_parse_cast');
     const caughtReq = badRes.some((v) => v.kind === 'unvalidated_request_body');
-    const negOk = caughtCast && caughtReq;
+    const negOk = wireCastCount >= 2 && caughtJsonParse && caughtReq;
     const posOk = cleanRes.length === 0;
     checks.push({
       scanner: 'wireBoundary',
@@ -242,8 +245,8 @@ export async function verifyScannerWitnesses(
       negativeControlCaught: negOk,
       positiveControlClean: posOk,
       detail: negOk && posOk
-        ? 'caught bare_response_json_cast & unvalidated_request_body; clean=0'
-        : `failed caughtCast=${caughtCast} caughtReq=${caughtReq} cleanLen=${cleanRes.length}`,
+        ? `caught wireJson=${wireCastCount} jsonParse=true unvalidatedReq=true; clean=0`
+        : `failed wireCastCount=${wireCastCount} caughtJsonParse=${caughtJsonParse} caughtReq=${caughtReq} cleanLen=${cleanRes.length}`,
     });
   }
 
@@ -324,7 +327,9 @@ export async function verifyScannerWitnesses(
         '  <boot_sequence mandatory="true"><step order="1">ok</step></boot_sequence>',
         '  <hard_invariants><invariant id="x">ok</invariant></hard_invariants>',
         '  <completed_state do_not_reaudit="true"><track id="1" name="t"><item>done</item></track></completed_state>',
-        '  <next_horizon_backlog priority_ordered="true"><objective id="1" priority="P0">do</objective></next_horizon_backlog>',
+        '  <next_horizon_backlog priority_ordered="true">',
+        '    <objective id="1" priority="P0"><target_files>src/does-not-exist.ts</target_files></objective>',
+        '  </next_horizon_backlog>',
         '  <verification_gates mandatory_before_commit="true"><gate>ok</gate></verification_gates>',
         '</session_handoff>',
       ].join('\n'),
@@ -335,11 +340,13 @@ export async function verifyScannerWitnesses(
       goodHandoffPath,
       [
         '<session_handoff version="1.0.0" date="2026-12-22">',
-        `  <metadata><repository>${tmpDir}</repository></metadata>`,
+        '  <metadata><repository>crucible-witness</repository></metadata>',
         '  <boot_sequence mandatory="true"><step order="1">ok</step></boot_sequence>',
         '  <hard_invariants><invariant id="x">ok</invariant></hard_invariants>',
         '  <completed_state do_not_reaudit="true"><track id="1" name="t"><item>done</item></track></completed_state>',
-        '  <next_horizon_backlog priority_ordered="true"><objective id="1" priority="P0">do</objective></next_horizon_backlog>',
+        '  <next_horizon_backlog priority_ordered="true">',
+        '    <objective id="1" priority="P0"><target_files>src/alive.ts</target_files></objective>',
+        '  </next_horizon_backlog>',
         '  <verification_gates mandatory_before_commit="true"><gate>ok</gate></verification_gates>',
         '</session_handoff>',
       ].join('\n'),
@@ -347,7 +354,9 @@ export async function verifyScannerWitnesses(
     );
     const badHandoff = await verifyNextSessionPrompt(tmpDir, badHandoffPath, null);
     const goodHandoff = await verifyNextSessionPrompt(tmpDir, goodHandoffPath, null);
-    const negHandoffOk = !badHandoff.passed && badHandoff.issues.some((i) => i.kind === 'STALE_PATH');
+    const caughtLocalLeak = badHandoff.issues.some((i) => i.kind === 'STALE_PATH' && i.ref?.includes('/Users/GregCastro'));
+    const caughtMissingRel = badHandoff.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === 'src/does-not-exist.ts');
+    const negHandoffOk = !badHandoff.passed && caughtLocalLeak && caughtMissingRel;
     const posHandoffOk = goodHandoff.passed;
     checks.push({
       scanner: 'handoffDrift',
@@ -355,8 +364,8 @@ export async function verifyScannerWitnesses(
       negativeControlCaught: negHandoffOk,
       positiveControlClean: posHandoffOk,
       detail: negHandoffOk && posHandoffOk
-        ? 'caught stale /Users/GregCastro path; clean XML passed'
-        : `negOk=${negHandoffOk} posOk=${posHandoffOk}`,
+        ? 'caught stale /Users/GregCastro path & missing repo-relative src/does-not-exist.ts; portable XML passed'
+        : `negOk=${negHandoffOk} localLeak=${caughtLocalLeak} missingRel=${caughtMissingRel} posOk=${posHandoffOk}`,
     });
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

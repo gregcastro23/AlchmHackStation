@@ -53,6 +53,9 @@ export interface IntakeSnapshot {
   repoPath: string;
   repoName: string;
   gitRoot: string | null;
+  primaryRepoRoot?: string | null;
+  canonicalBaseBranch?: string;
+  isLinkedWorktree?: boolean;
   branch: string;
   defaultBaseRef: string;
   headSha: string;
@@ -103,6 +106,7 @@ export interface FileAssertionsSummary {
 
 export interface AssertionsScanResult {
   filesScanned: number;
+  productionFilesScanned: number;
   asAny: SplitCounter;
   asUnknownAs: SplitCounter;
   singleAs: SplitCounter;
@@ -114,6 +118,7 @@ export interface AssertionsScanResult {
 
 export type WireBoundaryViolationKind =
   | 'bare_response_json_cast'
+  | 'json_parse_cast'
   | 'unvalidated_request_body';
 
 export interface WireBoundaryViolation {
@@ -127,6 +132,8 @@ export interface WireBoundaryViolation {
 
 export interface WireBoundaryScanResult {
   filesScanned: number;
+  wireJsonCasts: SplitCounter;
+  jsonParseCasts: SplitCounter;
   bareJsonCasts: SplitCounter;
   unvalidatedRequestBodies: SplitCounter;
   violations: WireBoundaryViolation[];
@@ -184,6 +191,7 @@ export type DiffViolationKind =
   | 'singleAs'
   | 'nonNullBang'
   | 'bare_response_json_cast'
+  | 'json_parse_cast'
   | 'untrackedSource';
 
 export interface DiffViolation {
@@ -228,8 +236,10 @@ export interface CrucibleMetricsPayload {
   asConstInfo: number;
   nonNullBangProduction: number;
   nonNullBangTest: number;
-  bareJsonCastsProduction: number;
-  bareJsonCastsTest: number;
+  wireJsonCastsProduction: number;
+  wireJsonCastsTest: number;
+  jsonParseCastsProduction: number;
+  jsonParseCastsTest: number;
   unvalidatedRequestBodies: number;
   deadModules: number;
   untrackedSourceFiles: number;
@@ -485,6 +495,22 @@ export interface RiskPolicyConfig {
   maxLowRiskLines: number;
   highRiskGlobs: string[];
   highRiskDiffPatterns: string[];
+}
+
+export interface DeadModulesConfig {
+  entryGlobs: string[];
+  excludeGlobs: string[];
+}
+
+export interface MigrationsConfig {
+  uniquePrefixFloor: number | null;
+  legacyAllowlist: string[];
+  frozenPreFloorCount: number | null;
+}
+
+export interface CrucibleRepoConfig extends RiskPolicyConfig {
+  deadModules: DeadModulesConfig;
+  migrations: MigrationsConfig;
 }
 
 export interface DiffRiskAssessment {

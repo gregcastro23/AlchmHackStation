@@ -9,11 +9,13 @@ import type {
   SplitCounter,
 } from '../types';
 import {
-  isTestFile,
+  isNonProductionPath,
   mapWithConcurrency,
   MAX_FILE_CONCURRENCY,
   walkRepoFiles,
 } from '../fsWalk';
+import { matchesGlobList } from '../riskPolicy';
+import { loadTsconfigGraphConfig } from './deadModuleScanner';
 
 const TS_EXTENSIONS: ReadonlySet<string> = new Set(['.ts', '.tsx', '.mts', '.cts']);
 
@@ -70,8 +72,14 @@ function getLineAndCol(sf: ts.SourceFile, pos: number): { line: number; column: 
   };
 }
 
-export function scanSourceAssertions(relPath: string, content: string): FileAssertionsSummary {
-  const isTest = isTestFile(relPath);
+export function scanSourceAssertions(
+  relPath: string,
+  content: string,
+  excludeGlobs: readonly string[] = [],
+): FileAssertionsSummary {
+  const isTest =
+    isNonProductionPath(relPath) ||
+    (excludeGlobs.length > 0 && matchesGlobList(relPath, excludeGlobs));
   const scriptKind = relPath.endsWith('.tsx') || relPath.endsWith('.jsx')
     ? ts.ScriptKind.TSX
     : ts.ScriptKind.TS;
@@ -139,18 +147,22 @@ export async function scanAssertions(
   repoPath: string,
   options: ScanAssertionsOptions = {},
 ): Promise<AssertionsScanResult> {
-  const files = await walkRepoFiles(repoPath, {
-    subDirs: options.subDirs,
-    extensions: TS_EXTENSIONS,
-    datalessSet: options.datalessSet,
-  });
+  const datalessSet = options.datalessSet ?? new Set<string>();
+  const [files, tsconfig] = await Promise.all([
+    walkRepoFiles(repoPath, {
+      subDirs: options.subDirs,
+      extensions: TS_EXTENSIONS,
+      datalessSet,
+    }),
+    loadTsconfigGraphConfig(repoPath, datalessSet),
+  ]);
 
   const targetFiles = files.filter((f) => !f.endsWith('.d.ts'));
 
   const summaries = await mapWithConcurrency(targetFiles, MAX_FILE_CONCURRENCY, async (relPath) => {
     try {
       const content = await fs.readFile(path.join(repoPath, relPath), 'utf8');
-      return scanSourceAssertions(relPath, content);
+      return scanSourceAssertions(relPath, content, tsconfig.excludeGlobs);
     } catch {
       return null;
     }
@@ -165,9 +177,11 @@ export async function scanAssertions(
   const hotspots: HotspotEntry[] = [];
 
   let filesScanned = 0;
+  let productionFilesScanned = 0;
   for (const summary of summaries) {
     if (!summary) continue;
     filesScanned += 1;
+    if (!summary.isTest) productionFilesScanned += 1;
     addSplit(asAny, summary.isTest, summary.asAny);
     addSplit(asUnknownAs, summary.isTest, summary.asUnknownAs);
     addSplit(singleAs, summary.isTest, summary.singleAs);
@@ -193,6 +207,7 @@ export async function scanAssertions(
 
   return {
     filesScanned,
+    productionFilesScanned,
     asAny,
     asUnknownAs,
     singleAs,

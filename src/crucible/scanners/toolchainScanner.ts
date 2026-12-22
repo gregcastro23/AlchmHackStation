@@ -14,6 +14,7 @@ import {
   runSubprocess,
   walkRepoFiles,
 } from '../fsWalk';
+import { loadCrucibleRepoConfig } from '../riskPolicy';
 
 export interface ToolchainScanOptions {
   skipToolchain?: boolean;
@@ -47,26 +48,56 @@ async function scanMigrations(
   const fullDir = path.join(repoPath, migrationDir);
   let entries: string[];
   try {
-    entries = (await fs.readdir(fullDir)).filter((f) => f.endsWith('.sql')).sort();
+    entries = (await fs.readdir(fullDir))
+      .filter((f) => f.endsWith('.sql') && !/\s\d+\.sql$/.test(f))
+      .sort();
   } catch {
     return { migrationDir, totalFiles: 0, duplicatePrefixes: [] };
   }
 
-  const byPrefix = new Map<string, string[]>();
+  const repoConfig = await loadCrucibleRepoConfig(repoPath);
+  const floor = repoConfig.migrations.uniquePrefixFloor;
+  const allowSet = new Set(repoConfig.migrations.legacyAllowlist);
+  const frozenCount = repoConfig.migrations.frozenPreFloorCount;
+
+  const byPrefix = new Map<string, { numPrefix: number; files: string[] }>();
+  const preFloorFiles: string[] = [];
+
   for (const file of entries) {
     const match = /^(\d+)[-_]/.exec(file);
     if (!match) continue;
-    const prefix = match[1];
-    const list = byPrefix.get(prefix) ?? [];
-    list.push(file);
-    byPrefix.set(prefix, list);
+    const numPrefix = Number.parseInt(match[1], 10);
+    const key = String(numPrefix);
+    const group = byPrefix.get(key) ?? { numPrefix, files: [] };
+    group.files.push(file);
+    byPrefix.set(key, group);
+    if (floor !== null && numPrefix < floor) {
+      preFloorFiles.push(file);
+    }
   }
 
-  const duplicatePrefixes = [...byPrefix.entries()]
-    .filter(([, files]) => files.length > 1)
-    .map(([prefix, files]) => ({ prefix, files }))
-    .sort((a, b) => a.prefix.localeCompare(b.prefix));
+  const duplicatePrefixes: Array<{ prefix: string; files: string[] }> = [];
+  for (const [prefix, group] of byPrefix.entries()) {
+    if (group.files.length <= 1) continue;
+    const isLegacyAllowed =
+      floor !== null &&
+      group.numPrefix < floor &&
+      allowSet.size > 0 &&
+      group.files.every((f) => allowSet.has(f));
+    if (!isLegacyAllowed) {
+      duplicatePrefixes.push({ prefix, files: group.files });
+    }
+  }
 
+  if (floor !== null && frozenCount !== null && preFloorFiles.length > frozenCount) {
+    const unexpected = preFloorFiles.filter((f) => !allowSet.has(f));
+    duplicatePrefixes.push({
+      prefix: `<${floor}`,
+      files: (unexpected.length > 0 ? unexpected : preFloorFiles).slice(0, 5),
+    });
+  }
+
+  duplicatePrefixes.sort((a, b) => a.prefix.localeCompare(b.prefix));
   return { migrationDir, totalFiles: entries.length, duplicatePrefixes };
 }
 

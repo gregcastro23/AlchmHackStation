@@ -1,6 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import type { DiffRiskAssessment, RiskPolicyConfig } from './types';
+import type { CrucibleRepoConfig, DiffRiskAssessment, RiskPolicyConfig } from './types';
 import {
   getNumber,
   getStringArray,
@@ -107,21 +107,64 @@ function globToRegExp(pattern: string): RegExp {
 }
 
 export function matchesRiskGlob(relPath: string, globPattern: string): boolean {
-  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '');
-  const expanded = expandBracePattern(globPattern.replace(/\\/g, '/'));
+  const norm = relPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  const cleanPattern = globPattern.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+  if (!cleanPattern) return false;
+  if (!/[*?{]/.test(cleanPattern)) {
+    return norm === cleanPattern || norm.startsWith(`${cleanPattern}/`);
+  }
+  const expanded = expandBracePattern(cleanPattern);
   return expanded.some((p) => globToRegExp(p).test(norm));
 }
 
-export async function loadRiskPolicyConfig(repoPath: string): Promise<RiskPolicyConfig> {
+export function matchesGlobList(relPath: string, globs: readonly string[]): boolean {
+  return globs.some((g) => matchesRiskGlob(relPath, g));
+}
+
+export async function loadCrucibleRepoConfig(repoPath: string): Promise<CrucibleRepoConfig> {
+  const defaults: CrucibleRepoConfig = {
+    ...DEFAULT_RISK_POLICY,
+    deadModules: { entryGlobs: [], excludeGlobs: [] },
+    migrations: {
+      uniquePrefixFloor: null,
+      legacyAllowlist: [],
+      frozenPreFloorCount: null,
+    },
+  };
   const cfgPath = path.join(path.resolve(repoPath), CRUCIBLE_CONFIG_REL_PATH);
-  if (!(await pathExists(cfgPath))) return DEFAULT_RISK_POLICY;
+  if (!(await pathExists(cfgPath))) return defaults;
 
   try {
     const parsed = parseJsonUnknown(await fs.readFile(cfgPath, 'utf8'));
-    if (!isRecord(parsed)) return DEFAULT_RISK_POLICY;
+    if (!isRecord(parsed)) return defaults;
+
     const extraGlobs = getStringArray(parsed, 'highRiskGlobs');
     const extraPatterns = getStringArray(parsed, 'highRiskDiffPatterns');
     const maxLowRiskLines = getNumber(parsed, 'maxLowRiskLines') ?? DEFAULT_RISK_POLICY.maxLowRiskLines;
+
+    const dmRaw = parsed['deadModules'];
+    const deadModules = isRecord(dmRaw)
+      ? {
+          entryGlobs: getStringArray(dmRaw, 'entryGlobs'),
+          excludeGlobs: getStringArray(dmRaw, 'excludeGlobs'),
+        }
+      : { entryGlobs: [], excludeGlobs: [] };
+
+    const migRaw = isRecord(parsed['migrations']) ? parsed['migrations'] : null;
+    const uniquePrefixFloor =
+      getNumber(parsed, 'migrationUniquePrefixFloor') ??
+      (migRaw ? getNumber(migRaw, 'uniquePrefixFloor') : null);
+    const topAllowlist = getStringArray(parsed, 'migrationLegacyAllowlist');
+    const legacyAllowlist =
+      topAllowlist.length > 0
+        ? topAllowlist
+        : migRaw
+          ? getStringArray(migRaw, 'legacyAllowlist')
+          : [];
+    const frozenPreFloorCount =
+      getNumber(parsed, 'migrationFrozenPreFloorCount') ??
+      (migRaw ? getNumber(migRaw, 'frozenPreFloorCount') : null);
+
     return {
       schemaVersion: 1,
       maxLowRiskLines: Math.max(1, maxLowRiskLines),
@@ -129,10 +172,26 @@ export async function loadRiskPolicyConfig(repoPath: string): Promise<RiskPolicy
       highRiskDiffPatterns: [
         ...new Set([...DEFAULT_RISK_POLICY.highRiskDiffPatterns, ...extraPatterns]),
       ],
+      deadModules,
+      migrations: {
+        uniquePrefixFloor: uniquePrefixFloor !== null ? Math.floor(uniquePrefixFloor) : null,
+        legacyAllowlist,
+        frozenPreFloorCount: frozenPreFloorCount !== null ? Math.floor(frozenPreFloorCount) : null,
+      },
     };
   } catch {
-    return DEFAULT_RISK_POLICY;
+    return defaults;
   }
+}
+
+export async function loadRiskPolicyConfig(repoPath: string): Promise<RiskPolicyConfig> {
+  const cfg = await loadCrucibleRepoConfig(repoPath);
+  return {
+    schemaVersion: cfg.schemaVersion,
+    maxLowRiskLines: cfg.maxLowRiskLines,
+    highRiskGlobs: cfg.highRiskGlobs,
+    highRiskDiffPatterns: cfg.highRiskDiffPatterns,
+  };
 }
 
 export function countDiffChangedLines(gitDiff: string): number {

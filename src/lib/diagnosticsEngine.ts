@@ -220,12 +220,12 @@ export function diagnosticsFromCrucibleBaseline(
   const m = baseline.metrics;
   const weakPoints: DiagnosticIssue[] = [];
 
-  if (m.bareJsonCastsProduction > 0 || m.unvalidatedRequestBodies > 0) {
+  if (m.wireJsonCastsProduction > 0 || m.jsonParseCastsProduction > 0 || m.unvalidatedRequestBodies > 0) {
     weakPoints.push({
       id: 'crucible_boundaries',
       severity: 'critical',
       category: 'security',
-      message: `${m.bareJsonCastsProduction} bare JSON cast(s) and ${m.unvalidatedRequestBodies} unvalidated request body read(s).`,
+      message: `${m.wireJsonCastsProduction} wire res.json() cast(s), ${m.jsonParseCastsProduction} JSON.parse() cast(s), and ${m.unvalidatedRequestBodies} unvalidated request body read(s).`,
       recommendation: 'Replace bare casts with runtime parsers and narrow request bodies before use.',
     });
   }

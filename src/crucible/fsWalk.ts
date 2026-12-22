@@ -25,6 +25,11 @@ export const EXCLUDED_DIRS: ReadonlySet<string> = new Set([
   '.husky',
   'build',
   'out',
+  'archive',
+  '.worktrees',
+  '.storybook-static',
+  '.open-next',
+  'dist-scripts',
 ]);
 
 // ---- Runtime type guards (zero `as` casts at boundaries) ----
@@ -61,8 +66,16 @@ export function parseJsonUnknown(raw: string): unknown {
 export function isTestFile(relPath: string): boolean {
   const normalized = relPath.replace(/\\/g, '/');
   return (
-    /\.(?:test|spec)\.[cm]?[jt]sx?$/i.test(normalized) ||
-    /(?:^|\/)(?:__tests__|tests|test)\//.test(normalized)
+    /\.(?:test|spec|stories)\.[cm]?[jt]sx?$/i.test(normalized) ||
+    /(?:^|\/)(?:__tests__|__mocks__|tests|test)\//.test(normalized)
+  );
+}
+
+export function isNonProductionPath(relPath: string): boolean {
+  const normalized = relPath.replace(/\\/g, '/');
+  return (
+    isTestFile(normalized) ||
+    /(?:^|\/)(?:\.storybook|scripts)\//.test(normalized)
   );
 }
 

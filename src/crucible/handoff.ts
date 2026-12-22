@@ -50,6 +50,64 @@ function healStalePaths(text: string): string {
     .replace(/\/Users\/GregCastro\//g, `/Users/${userName}/`);
 }
 
+function escapeRegExp(value: string): string {
+  return value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+export function normalizePortableRepoPaths(
+  text: string,
+  roots: {
+    repoPath: string;
+    gitRoot?: string | null;
+    primaryRepoRoot?: string | null;
+    realRoots?: readonly string[];
+  },
+): string {
+  let out = healStalePaths(text);
+  const home = os.homedir().replace(/\/+$/, '');
+  const rootSet = new Set<string>();
+  for (const candidate of [
+    roots.repoPath,
+    roots.gitRoot ?? '',
+    roots.primaryRepoRoot ?? '',
+    ...(roots.realRoots ?? []),
+  ]) {
+    if (!candidate) continue;
+    const clean = path.resolve(candidate).replace(/\/+$/, '');
+    if (clean && clean !== '/') rootSet.add(clean);
+  }
+  const sortedRoots = [...rootSet].sort((a, b) => b.length - a.length);
+
+  const primaryClean = roots.primaryRepoRoot
+    ? path.resolve(roots.primaryRepoRoot).replace(/\/+$/, '')
+    : null;
+  const primaryHomeTilde =
+    primaryClean && primaryClean.startsWith(`${home}/`)
+      ? `~/${primaryClean.slice(home.length + 1)}`
+      : '../node_modules_parent';
+
+  for (const root of sortedRoots) {
+    const escaped = escapeRegExp(root);
+    // Preserve symlink docs such as `ln -s /Users/.../repo/node_modules node_modules`
+    out = out.replace(
+      new RegExp(`${escaped}/node_modules(?=[\\s'"\\\`\\),;:]|$)`, 'g'),
+      primaryHomeTilde === '../node_modules_parent'
+        ? '../node_modules'
+        : `${primaryHomeTilde}/node_modules`,
+    );
+    // Convert file:///Users/.../repo/path -> path
+    out = out.replace(new RegExp(`file://${escaped}/`, 'g'), '');
+    // Convert /Users/.../repo/path -> path
+    out = out.replace(new RegExp(`${escaped}/`, 'g'), '');
+    // Convert standalone /Users/.../repo (not followed by /) -> .
+    out = out.replace(new RegExp(`${escaped}(?![/\\w.-])`, 'g'), '.');
+  }
+
+  // Strip any remaining machine-local /Users/<name>/ or /home/<name>/ absolute prefixes
+  out = out.replace(/(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+\//g, '~/');
+  return out;
+}
+
 function bumpMinorVersion(prev: string | null): string {
   if (!prev) return '2.0.0';
   const parts = prev.split('.').map((p) => Number.parseInt(p, 10));
@@ -425,6 +483,27 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
     rawTracks = [{ id: initTrack.id, raw: renderTrackXml(initTrack) }];
   }
 
+  // Resolve realpaths for portable normalization
+  const realRoots: string[] = [];
+  for (const cand of [repoPath, intake.gitRoot ?? '', intake.primaryRepoRoot ?? '']) {
+    if (!cand) continue;
+    const real = await fs.realpath(cand).catch(() => path.resolve(cand));
+    realRoots.push(real);
+  }
+  const normalizeText = (s: string): string =>
+    normalizePortableRepoPaths(s, {
+      repoPath,
+      gitRoot: intake.gitRoot,
+      primaryRepoRoot: intake.primaryRepoRoot,
+      realRoots,
+    });
+
+  // Normalize raw track entries so archived tracks also remain portable
+  rawTracks = rawTracks.map((entry) => ({
+    id: entry.id,
+    raw: normalizeText(entry.raw),
+  }));
+
   // Cold-archive older tracks beyond INLINE_TRACK_LIMIT into .alchm/history/completed-tracks.xml
   let coldArchiveTag = '';
   let inlineRawTracks = rawTracks;
@@ -461,7 +540,8 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
     `asUnknownAsProduction="${m.asUnknownAsProduction}"`,
     `singleAsProduction="${m.singleAsProduction}"`,
     `nonNullBangProduction="${m.nonNullBangProduction}"`,
-    `bareJsonCastsProduction="${m.bareJsonCastsProduction}"`,
+    `wireJsonCastsProduction="${m.wireJsonCastsProduction}"`,
+    `jsonParseCastsProduction="${m.jsonParseCastsProduction}"`,
     `unvalidatedRequestBodies="${m.unvalidatedRequestBodies}"`,
     `deadModules="${m.deadModules}"`,
     `untrackedSourceFiles="${m.untrackedSourceFiles}"`,
@@ -471,13 +551,16 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
   let order = 1;
 
   if (m.tscErrors > 0 || m.eslintErrors > 0) {
+    const compilerTarget = (await pathExists(path.join(repoPath, 'tsconfig.json')))
+      ? ['tsconfig.json']
+      : ['src/'];
     objectives.push(
       renderObjectiveXml({
         id: 'CRUCIBLE-P0-COMPILER',
         priority: 'P0',
         order: order++,
         name: 'Resolve TypeScript / ESLint Error Blockers',
-        targetFiles: ['tsconfig.json'],
+        targetFiles: compilerTarget,
         workerSlice: 'compiler-gate',
         description: `Reduce tscErrors (${m.tscErrors}) and eslintErrors (${m.eslintErrors}) to 0 before feature work.`,
         acceptanceCommand: 'bun ./bin/alchm.ts crucible verify',
@@ -485,7 +568,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
     );
   }
 
-  if (m.bareJsonCastsProduction > 0 || m.unvalidatedRequestBodies > 0) {
+  if (m.wireJsonCastsProduction > 0 || m.jsonParseCastsProduction > 0 || m.unvalidatedRequestBodies > 0) {
     const boundaryFiles =
       options.wireBoundary?.hotspots.slice(0, 5).map((h) => h.file) ?? ['src/'];
     objectives.push(
@@ -496,7 +579,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
         name: 'Harden Wire Boundaries (JSON Casts & Request Body Parsing)',
         targetFiles: boundaryFiles,
         workerSlice: 'wire-boundary-parsers',
-        description: `Eliminate ${m.bareJsonCastsProduction} production bare JSON cast(s) and ${m.unvalidatedRequestBodies} unvalidated request body read(s) using runtime type guards.`,
+        description: `Eliminate ${m.wireJsonCastsProduction} wire res.json() cast(s), ${m.jsonParseCastsProduction} JSON.parse() cast(s), and ${m.unvalidatedRequestBodies} unvalidated request body read(s) using runtime type guards.`,
         acceptanceCommand: 'bun ./bin/alchm.ts crucible ratchet',
       }),
     );
@@ -565,7 +648,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
         priority: 'P2',
         order: order++,
         name: legacyTask.name,
-        targetFiles: ['src/components/'],
+        targetFiles: ['src/'],
         workerSlice: legacyTask.id,
         description: legacyTask.items.join(' '),
         acceptanceCommand: 'bun run lint && bun run build',
@@ -596,7 +679,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
       : objectives.join('\n\n');
 
   const bootBlockXml = preservedBootSequence
-    ? `  ${preservedBootSequence}`
+    ? `  ${normalizeText(preservedBootSequence)}`
     : [
         `  <boot_sequence mandatory="true">`,
         `    <step order="1" name="process_hygiene">Inspect active listeners (lsof ${escapeXml(portKillCmd)}; exit 1 means clean) and check git status -sb, git branch --show-current, and git worktree list.</step>`,
@@ -608,7 +691,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
       ].join('\n');
 
   const gatesBlockXml = preservedVerificationGates
-    ? `  ${preservedVerificationGates}`
+    ? `  ${normalizeText(preservedVerificationGates)}`
     : [
         `  <verification_gates mandatory_before_commit="true">`,
         `    <gate order="1" name="crucible_verify">bun ./bin/alchm.ts crucible verify</gate>`,
@@ -619,15 +702,17 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
 
   const preservedInvariantsXml =
     parsed.domainInvariants.length > 0
-      ? `\n${parsed.domainInvariants.map((inv) => `    ${inv}`).join('\n')}`
+      ? `\n${parsed.domainInvariants.map((inv) => `    ${normalizeText(inv)}`).join('\n')}`
       : `\n    <invariant id="secret_isolation" mandatory="true">Never expose API keys, auth tokens, or signing secrets to the browser bundle or commit artifacts.</invariant>\n    <invariant id="two_witness_proof" mandatory="true">Every static zero claim requires a built-in negative control witness proving the scanner catches seeded defects.</invariant>`;
+
+  const normalizedObjectivesBlock = normalizeText(finalObjectivesBlock);
 
   const xml = [
     `<session_handoff version="${escapeXml(version)}" date="${escapeXml(date)}" engine="alchm-crucible">`,
     ``,
     `  <metadata>`,
-    `    <repository>${escapeXml(repoPath)}</repository>`,
-    `    <base_branch commit="${escapeXml(intake.headSha)}">${escapeXml(intake.branch)}</base_branch>`,
+    `    <repository>${escapeXml(intake.repoName)}</repository>`,
+    `    <base_branch commit="${escapeXml(intake.headSha)}">${escapeXml(intake.canonicalBaseBranch ?? intake.branch)}</base_branch>`,
     `    <baseline_seal sha256="${escapeXml(baseline.sealSha256)}" health="${baseline.health.overall}" />`,
     `    <hardware_profile>Apple Silicon / 16 GB Unified Memory</hardware_profile>`,
     `    <runtime_policy>Bun-strict (bun run ..., bunx ..., bun --bun run dev). Never invoke npm or npx. Ports monitored: ${escapeXml(occupiedPorts)}.</runtime_policy>`,
@@ -638,7 +723,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
     `  <hard_invariants>`,
     `    <invariant ${staticRatchetAttrs}>`,
     `      Committed baseline .alchm/baselines/crucible-baseline.json is machine-owned truth (seal ${escapeXml(baseline.sealSha256.slice(0, 16))}...). Never hand-edit it; lock improvements exclusively via alchm crucible ratchet.`,
-    `      Live baseline snapshot: health=${baseline.health.overall}/100, tscErrors=${m.tscErrors}, eslintErrors=${m.eslintErrors}, eslintWarnings=${m.eslintWarnings}, asAnyProd=${m.asAnyProduction}, asUnknownAsProd=${m.asUnknownAsProduction}, singleAsProd=${m.singleAsProduction}, nonNullBangProd=${m.nonNullBangProduction}, bareJsonProd=${m.bareJsonCastsProduction}, unvalidatedReqBodies=${m.unvalidatedRequestBodies}, deadModules=${m.deadModules}, untrackedSource=${m.untrackedSourceFiles}.`,
+    `      Live baseline snapshot: health=${baseline.health.overall}/100, tscErrors=${m.tscErrors}, eslintErrors=${m.eslintErrors}, eslintWarnings=${m.eslintWarnings}, asAnyProd=${m.asAnyProduction}, asUnknownAsProd=${m.asUnknownAsProduction}, singleAsProd=${m.singleAsProduction}, nonNullBangProd=${m.nonNullBangProduction}, wireJsonProd=${m.wireJsonCastsProduction}, jsonParseProd=${m.jsonParseCastsProduction}, unvalidatedReqBodies=${m.unvalidatedRequestBodies}, deadModules=${m.deadModules}, untrackedSource=${m.untrackedSourceFiles}.`,
     `    </invariant>${preservedInvariantsXml}`,
     `  </hard_invariants>`,
     ``,
@@ -647,7 +732,7 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
     `  </completed_state>`,
     ``,
     `  <next_horizon_backlog priority_ordered="true">`,
-    finalObjectivesBlock,
+    normalizedObjectivesBlock,
     `  </next_horizon_backlog>`,
     ``,
     gatesBlockXml,
@@ -775,7 +860,8 @@ function readBaselineJsonSyncShape(parsed: unknown): {
     'asUnknownAsProduction',
     'singleAsProduction',
     'nonNullBangProduction',
-    'bareJsonCastsProduction',
+    'wireJsonCastsProduction',
+    'jsonParseCastsProduction',
     'unvalidatedRequestBodies',
     'deadModules',
     'untrackedSourceFiles',
@@ -859,24 +945,108 @@ export async function verifyNextSessionPrompt(
     }
   }
 
-  // Check for stale absolute /Users/... paths (e.g. /Users/GregCastro/...)
-  const userPathRe = /\/Users\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/g;
+  // Resolve active repository top-level for portable repo-relative STALE_PATH validation
+  const topRes = await runSubprocess('git', ['rev-parse', '--show-toplevel'], {
+    cwd: repoPath,
+    timeoutMs: 3000,
+  });
+  const topLevel = topRes.exitCode === 0 && topRes.stdout.trim()
+    ? path.resolve(topRes.stdout.trim())
+    : repoPath;
+
+  // Check A: forbid machine-local absolute paths (/Users/... or /home/...) & absolute <repository>
+  const repoTagMatch = /<repository>([\s\S]*?)<\/repository>/i.exec(content);
+  if (repoTagMatch) {
+    const repoTagVal = unescapeXml(repoTagMatch[1].trim());
+    if (
+      repoTagVal.startsWith('/') ||
+      repoTagVal.startsWith('~') ||
+      repoTagVal.includes('\\')
+    ) {
+      issues.push({
+        kind: 'STALE_PATH',
+        severity: 'error',
+        message: `<repository> must be a portable repo slug, not a machine-local path: ${repoTagVal}`,
+        ref: repoTagVal,
+      });
+    }
+  }
+
+  const localAbsPathRe = /(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/g;
   const seenPaths = new Set<string>();
-  let pm: RegExpExecArray | null = userPathRe.exec(content);
+  let pm: RegExpExecArray | null = localAbsPathRe.exec(content);
   while (pm) {
     const candidate = pm[0];
     if (!seenPaths.has(candidate)) {
       seenPaths.add(candidate);
-      if (candidate.includes('/Users/GregCastro') || !(await pathExists(candidate))) {
+      issues.push({
+        kind: 'STALE_PATH',
+        severity: 'error',
+        message: `Machine-local path leaked into portable handoff: ${candidate}`,
+        ref: candidate,
+      });
+    }
+    pm = localAbsPathRe.exec(content);
+  }
+
+  // Check B: validate repo-relative <target_files> inside <next_horizon_backlog>
+  const backlogBlock = extractXmlTagBlock(content, 'next_horizon_backlog') ?? '';
+  const targetFilesRe = /<target_files>([\s\S]*?)<\/target_files>/gi;
+  let tfMatch: RegExpExecArray | null = targetFilesRe.exec(backlogBlock);
+  while (tfMatch) {
+    for (const rawLine of tfMatch[1].split('\n')) {
+      const rel = unescapeXml(rawLine.trim());
+      if (!rel || /[*?<>{}]/.test(rel) || seenPaths.has(`rel:${rel}`)) continue;
+      seenPaths.add(`rel:${rel}`);
+      const resolved = path.resolve(topLevel, rel);
+      const inRepo = resolved === topLevel || resolved.startsWith(topLevel + path.sep);
+      if (!inRepo || !(await pathExists(resolved))) {
         issues.push({
           kind: 'STALE_PATH',
           severity: 'error',
-          message: `Referenced path does not exist or is stale: ${candidate}`,
-          ref: candidate,
+          message: `Referenced repo-relative target path does not exist: ${rel}`,
+          ref: rel,
         });
       }
     }
-    pm = userPathRe.exec(content);
+    tfMatch = targetFilesRe.exec(backlogBlock);
+  }
+
+  // Also check inline markdown links outside <completed_state>
+  const contentWithoutCompleted = content.replace(
+    /<completed_state\b[^>]*>[\s\S]*?<\/completed_state>/gi,
+    '',
+  );
+  const mdLinkRe = /\[[^\]]+\]\(([^)]+)\)/g;
+  let lm: RegExpExecArray | null = mdLinkRe.exec(contentWithoutCompleted);
+  while (lm) {
+    const rawTarget = lm[1].trim();
+    const isExternal =
+      rawTarget.startsWith('http://') ||
+      rawTarget.startsWith('https://') ||
+      rawTarget.startsWith('mailto:') ||
+      rawTarget.startsWith('#') ||
+      rawTarget.startsWith('~') ||
+      rawTarget.startsWith('conversation://') ||
+      rawTarget.startsWith('sidecar://') ||
+      rawTarget.startsWith('file://');
+    if (!isExternal && !rawTarget.startsWith('/')) {
+      const cleanTarget = rawTarget.split('#')[0];
+      if (cleanTarget && !/[*?<>{}]/.test(cleanTarget) && !seenPaths.has(`md:${cleanTarget}`)) {
+        seenPaths.add(`md:${cleanTarget}`);
+        const resolved = path.resolve(topLevel, cleanTarget);
+        const inRepo = resolved === topLevel || resolved.startsWith(topLevel + path.sep);
+        if (!inRepo || !(await pathExists(resolved))) {
+          issues.push({
+            kind: 'STALE_PATH',
+            severity: 'error',
+            message: `Referenced repo-relative markdown link does not exist: ${cleanTarget}`,
+            ref: cleanTarget,
+          });
+        }
+      }
+    }
+    lm = mdLinkRe.exec(contentWithoutCompleted);
   }
 
   // Check baseline seal & live metric parity

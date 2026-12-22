@@ -167,24 +167,25 @@ export async function runDiffGuard(
       }
     }
 
-    const baseWire = scanSourceWireBoundaries(rel, baseContent).filter(
-      (v) => v.kind === 'bare_response_json_cast',
-    );
-    const currWire = scanSourceWireBoundaries(rel, currentContent).filter(
-      (v) => v.kind === 'bare_response_json_cast',
-    );
-    const wireDelta = currWire.length - baseWire.length;
-    if (wireDelta > 0) {
-      const baseSnippets = new Set(baseWire.map((v) => v.snippet));
-      const sample = currWire.find((v) => !baseSnippets.has(v.snippet)) ?? currWire[0];
-      violations.push({
-        file: rel,
-        kind: 'bare_response_json_cast',
-        line: sample?.line ?? 1,
-        column: sample?.column ?? 1,
-        delta: wireDelta,
-        snippet: sample?.snippet ?? `+${wireDelta} bare_response_json_cast`,
-      });
+    const baseAllWire = scanSourceWireBoundaries(rel, baseContent);
+    const currAllWire = scanSourceWireBoundaries(rel, currentContent);
+
+    for (const wireKind of ['bare_response_json_cast', 'json_parse_cast'] as const) {
+      const baseWire = baseAllWire.filter((v) => v.kind === wireKind);
+      const currWire = currAllWire.filter((v) => v.kind === wireKind);
+      const wireDelta = currWire.length - baseWire.length;
+      if (wireDelta > 0) {
+        const baseSnippets = new Set(baseWire.map((v) => v.snippet));
+        const sample = currWire.find((v) => !baseSnippets.has(v.snippet)) ?? currWire[0];
+        violations.push({
+          file: rel,
+          kind: wireKind,
+          line: sample?.line ?? 1,
+          column: sample?.column ?? 1,
+          delta: wireDelta,
+          snippet: sample?.snippet ?? `+${wireDelta} ${wireKind}`,
+        });
+      }
     }
   }
 
