@@ -1,7 +1,28 @@
+import fs from 'node:fs/promises';
 import os from 'node:os';
+import path from 'node:path';
 import type { DiscoveredModelRunner } from '../types';
 import type { ProviderCircuitHealth, RouteLanePolicy } from '../../lib/modelOps';
 import { runSubprocess } from '../fsWalk';
+
+export function hasPlausibleApiKey(raw: string | undefined): boolean {
+  if (!raw) return false;
+  const trimmed = raw.trim();
+  if (trimmed.length < 16) return false;
+  if (/^(?:your[-_]|replace[-_]|placeholder|changeme|<|xxx|todo)/i.test(trimmed)) {
+    return false;
+  }
+  return true;
+}
+
+async function hasNonEmptyFile(filePath: string): Promise<boolean> {
+  try {
+    const stat = await fs.stat(filePath);
+    return stat.isFile() && stat.size > 10;
+  } catch {
+    return false;
+  }
+}
 
 export const DEFAULT_CROSSCHECK_LANE: RouteLanePolicy = {
   id: 'crucible-adversarial-review',
@@ -74,10 +95,31 @@ export async function discoverModelRunners(): Promise<DiscoveredModelRunner[]> {
     probeLocalCli('gemini', ['--version']),
   ]);
 
-  const hasAnthropicKey = Boolean(process.env['ANTHROPIC_API_KEY']);
-  const hasOpenAiKey = Boolean(process.env['OPENAI_API_KEY']);
-  const hasGeminiKey = Boolean(process.env['GEMINI_API_KEY']);
-  const hasOpenRouterKey = Boolean(process.env['OPENROUTER_API_KEY']);
+  const hasAnthropicKey = hasPlausibleApiKey(process.env['ANTHROPIC_API_KEY']);
+  const hasOpenAiKey = hasPlausibleApiKey(process.env['OPENAI_API_KEY']);
+  const hasGeminiKey = hasPlausibleApiKey(process.env['GEMINI_API_KEY']);
+  const hasGoogleKey = hasPlausibleApiKey(process.env['GOOGLE_API_KEY']);
+  const hasOpenRouterKey = hasPlausibleApiKey(process.env['OPENROUTER_API_KEY']);
+
+  const [hasCodexAuthFile, hasGeminiOauthFile] = await Promise.all([
+    hasNonEmptyFile(path.join(os.homedir(), '.codex', 'auth.json')),
+    hasNonEmptyFile(path.join(os.homedir(), '.gemini', 'oauth_creds.json')),
+  ]);
+
+  const codexAuthenticated = codexCli.authenticated && (hasOpenAiKey || hasCodexAuthFile);
+  const codexReason = !codexCli.installed
+    ? codexCli.detail
+    : codexAuthenticated
+      ? codexCli.detail
+      : 'codex installed, but no ~/.codex/auth.json or OPENAI_API_KEY found';
+
+  const geminiAuthenticated =
+    geminiCli.authenticated && (hasGeminiKey || hasGoogleKey || hasGeminiOauthFile);
+  const geminiReason = !geminiCli.installed
+    ? geminiCli.detail
+    : geminiAuthenticated
+      ? geminiCli.detail
+      : 'gemini installed, but no ~/.gemini/oauth_creds.json or GEMINI_API_KEY found';
 
   const runners: DiscoveredModelRunner[] = [
     {
@@ -100,8 +142,8 @@ export async function discoverModelRunners(): Promise<DiscoveredModelRunner[]> {
       kind: 'cli',
       label: 'OpenAI Codex CLI',
       available: codexCli.installed,
-      authenticated: codexCli.authenticated,
-      reason: codexCli.detail,
+      authenticated: codexAuthenticated,
+      reason: codexReason,
       estimatedCostUsdPerRun: 0.06,
       timeoutMs: DEFAULT_CROSSCHECK_LANE.timeoutMs,
       circuitState: getProviderCircuitState('openai'),
@@ -113,8 +155,8 @@ export async function discoverModelRunners(): Promise<DiscoveredModelRunner[]> {
       kind: 'cli',
       label: 'Gemini CLI',
       available: geminiCli.installed,
-      authenticated: geminiCli.authenticated,
-      reason: geminiCli.detail,
+      authenticated: geminiAuthenticated,
+      reason: geminiReason,
       estimatedCostUsdPerRun: 0.04,
       timeoutMs: DEFAULT_CROSSCHECK_LANE.timeoutMs,
       circuitState: getProviderCircuitState('google'),

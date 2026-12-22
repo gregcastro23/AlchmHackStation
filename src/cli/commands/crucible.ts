@@ -809,15 +809,17 @@ ${c.bold('Options:')}
     }
     if (isAgent) {
       const riskLabel = artifact.riskAssessment?.requiresExternalCouncil ? 'high' : 'low';
+      const statusLabel = artifact.executionStatus ?? 'ok';
       const prefix = artifact.consensusVerdict === 'APPROVE_AND_RATCHET' ? 'PASS' : artifact.consensusVerdict;
       console.log(
-        `${prefix} mode=${artifact.mode} risk=${riskLabel} verifiers=${artifact.verifierModelIds.join(',')} blockers=${artifact.blockingFindings.length} conf=${artifact.confidence}`,
+        `${prefix} mode=${artifact.mode} status=${statusLabel} risk=${riskLabel} verifiers=${artifact.verifierModelIds.join(',')} blockers=${artifact.blockingFindings.length} conf=${artifact.confidence}`,
       );
       if (artifact.consensusVerdict === 'REQUEST_CHANGES') process.exit(1);
       return;
     }
     printBox(`Crucible Cross-Check (${artifact.mode.toUpperCase()})`, [
       `Verdict:           ${artifact.consensusVerdict === 'APPROVE_AND_RATCHET' ? c.emerald(artifact.consensusVerdict) : c.red(artifact.consensusVerdict)}`,
+      `Status:            ${artifact.executionStatus ?? 'ok'}`,
       `Confidence:        ${artifact.confidence}`,
       `Builder:           ${artifact.builderModelId}`,
       `Verifiers:         ${artifact.verifierModelIds.join(', ')}`,

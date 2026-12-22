@@ -33,8 +33,11 @@ import {
   AdversarialSeparationError,
   assertPayloadIsBlind,
   buildBlindVerifierPayload,
+  classifyRunnerError,
+  parseReviewJson,
   selectDistinctVerifiers,
 } from '../src/crucible/models/runners';
+import { hasPlausibleApiKey } from '../src/crucible/models/registry';
 import { runCrossCheck } from '../src/crucible/crosscheck';
 import {
   formatAgentFailOutput,
@@ -1540,6 +1543,155 @@ await test('leading flags fall through to scan and copy omits zero-count clauses
     else process.env['ALCHM_CACHE_DIR'] = prevCache;
     await fs.rm(dir, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 29. Native-fetch Anthropic smoke test, CLI JSON envelope unwrapping, and auth/no-credentials status
+await test('crosscheck validates API keys, unwraps JSON envelopes, and classifies auth-error vs ok', async () => {
+  assert.equal(hasPlausibleApiKey(undefined), false);
+  assert.equal(hasPlausibleApiKey('short'), false);
+  assert.equal(hasPlausibleApiKey('your_anthropic_api_key_here'), false);
+  assert.equal(hasPlausibleApiKey('sk-ant-test-valid-1234567890'), true);
+  assert.equal(classifyRunnerError('Anthropic HTTP 401'), 'auth');
+  assert.equal(classifyRunnerError('CLI exited unexpectedly with SIGTERM'), 'execution');
+
+  const envelope = JSON.stringify({
+    type: 'result',
+    subtype: 'success',
+    result: JSON.stringify({
+      verdict: 'APPROVE_AND_RATCHET',
+      confidence: 0.91,
+      axes: {
+        specConformance: 0.95,
+        securityAndEdgeCases: 0.9,
+        typeAndBoundarySafety: 0.92,
+        regressionRisk: 0.9,
+      },
+      blockingFindings: [],
+      nonBlockingNotes: ['envelope ok'],
+    }),
+  });
+  const unwrapped = parseReviewJson(envelope, 'anthropic:claude-cli', 120);
+  assert.equal(unwrapped.verdict, 'APPROVE_AND_RATCHET');
+  assert.equal(unwrapped.confidence, 0.91);
+  assert.equal(unwrapped.error, undefined);
+
+  const dir = await createTempRepo('crosscheck-http-auth');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-cc-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  const prevEndpoint = process.env['ALCHM_ANTHROPIC_API_URL'];
+  const prevAnthropicKey = process.env['ANTHROPIC_API_KEY'];
+  const prevOpenAiKey = process.env['OPENAI_API_KEY'];
+  const prevGeminiKey = process.env['GEMINI_API_KEY'];
+  const prevGoogleKey = process.env['GOOGLE_API_KEY'];
+  const prevOpenRouterKey = process.env['OPENROUTER_API_KEY'];
+  const prevHome = process.env['HOME'];
+  const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-empty-home-'));
+
+  let mockStatus = 200;
+  let seenApiKey = '';
+  let seenVersion = '';
+  const server = http.createServer((req, res) => {
+    const keyHeader = req.headers['x-api-key'];
+    const verHeader = req.headers['anthropic-version'];
+    seenApiKey = typeof keyHeader === 'string' ? keyHeader : '';
+    seenVersion = typeof verHeader === 'string' ? verHeader : '';
+    req.resume();
+    req.on('end', () => {
+      res.writeHead(mockStatus, { 'Content-Type': 'application/json' });
+      if (mockStatus === 200) {
+        res.end(
+          JSON.stringify({
+            id: 'msg_test',
+            type: 'message',
+            content: [
+              {
+                type: 'text',
+                text: '```json\n{"verdict":"APPROVE_AND_RATCHET","confidence":0.94,"axes":{"specConformance":0.95,"securityAndEdgeCases":0.95,"typeAndBoundarySafety":0.92,"regressionRisk":0.94},"blockingFindings":[],"nonBlockingNotes":["clean"],"rawSummary":"All invariants satisfied."}\n```',
+              },
+            ],
+          }),
+        );
+      } else {
+        res.end(JSON.stringify({ error: { type: 'authentication_error', message: 'invalid x-api-key' } }));
+      }
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string', 'mock server address must be a TCP socket');
+    process.env['ALCHM_CACHE_DIR'] = cacheDir;
+    process.env['ALCHM_ANTHROPIC_API_URL'] = `http://127.0.0.1:${addr.port}/v1/messages`;
+    process.env['ANTHROPIC_API_KEY'] = 'test-loopback-key-1234567890';
+    delete process.env['OPENAI_API_KEY'];
+    delete process.env['GEMINI_API_KEY'];
+    delete process.env['GOOGLE_API_KEY'];
+    delete process.env['OPENROUTER_API_KEY'];
+    process.env['HOME'] = emptyHome;
+
+    await captureBaseline(dir, { skipToolchain: true, force: true });
+    await git(dir, ['add', '.alchm/baselines/crucible-baseline.json']);
+    await git(dir, ['commit', '-m', 'add baseline']);
+
+    // Case A: 200 OK Claude /v1/messages response
+    mockStatus = 200;
+    const okRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['anthropic:claude-sonnet-4-6'],
+      skipToolchain: true,
+    });
+    assert.equal(seenApiKey, 'test-loopback-key-1234567890');
+    assert.equal(seenVersion, '2023-06-01');
+    assert.equal(okRun.executionStatus, 'ok');
+    assert.equal(okRun.consensusVerdict, 'APPROVE_AND_RATCHET');
+    assert.equal(okRun.confidence, 0.94);
+
+    // Case B: 401 Unauthorized triggers auth-error + local:heuristic-static fallback
+    await fs.writeFile(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'test-crosscheck-http-auth', private: true, version: '1.0.1' }, null, 2),
+      'utf8',
+    );
+    mockStatus = 401;
+    const authFailRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['anthropic:claude-sonnet-4-6'],
+      skipToolchain: true,
+    });
+    assert.equal(authFailRun.executionStatus, 'auth-error');
+    assert.equal(authFailRun.consensusVerdict, 'ESCALATE');
+    assert.ok(authFailRun.verifierModelIds.includes('local:heuristic-static'));
+    assert.equal(authFailRun.confidence, 0.85);
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    if (prevEndpoint === undefined) delete process.env['ALCHM_ANTHROPIC_API_URL'];
+    else process.env['ALCHM_ANTHROPIC_API_URL'] = prevEndpoint;
+    if (prevAnthropicKey === undefined) delete process.env['ANTHROPIC_API_KEY'];
+    else process.env['ANTHROPIC_API_KEY'] = prevAnthropicKey;
+    if (prevOpenAiKey === undefined) delete process.env['OPENAI_API_KEY'];
+    else process.env['OPENAI_API_KEY'] = prevOpenAiKey;
+    if (prevGeminiKey === undefined) delete process.env['GEMINI_API_KEY'];
+    else process.env['GEMINI_API_KEY'] = prevGeminiKey;
+    if (prevGoogleKey === undefined) delete process.env['GOOGLE_API_KEY'];
+    else process.env['GOOGLE_API_KEY'] = prevGoogleKey;
+    if (prevOpenRouterKey === undefined) delete process.env['OPENROUTER_API_KEY'];
+    else process.env['OPENROUTER_API_KEY'] = prevOpenRouterKey;
+    if (prevHome === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = prevHome;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+    await fs.rm(emptyHome, { recursive: true, force: true });
   }
 });
 

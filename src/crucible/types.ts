@@ -424,6 +424,13 @@ export interface DiscoveredModelRunner {
 
 export type ReviewVerdict = 'APPROVE_AND_RATCHET' | 'REQUEST_CHANGES' | 'ESCALATE';
 
+export type CrossCheckExecutionStatus =
+  | 'ok'
+  | 'local-only'
+  | 'no-credentials'
+  | 'auth-error'
+  | 'runner-error';
+
 export interface AdversarialFinding {
   severity: CrucibleSeverity;
   file: string;
@@ -451,6 +458,7 @@ export interface AdversarialReviewResult {
   durationMs: number;
   rawSummary: string;
   error?: string;
+  errorKind?: 'auth' | 'execution' | 'parse';
 }
 
 export interface BlindVerifierPayload {
@@ -481,6 +489,7 @@ export interface CrossCheckConsensusArtifact {
   verifierModelIds: string[];
   blindPayloadVerified: boolean;
   selfReviewAllowed: boolean;
+  executionStatus?: CrossCheckExecutionStatus;
   consensusVerdict: ReviewVerdict;
   confidence: number;
   gatesPassed: boolean;

@@ -4,6 +4,7 @@ import type {
   AdversarialFinding,
   AdversarialReviewResult,
   CrossCheckConsensusArtifact,
+  CrossCheckExecutionStatus,
   ReviewVerdict,
 } from './types';
 import { pathExists, runSubprocess, sanitizeSecrets } from './fsWalk';
@@ -17,6 +18,7 @@ import { discoverModelRunners } from './models/registry';
 import {
   assertPayloadIsBlind,
   buildBlindVerifierPayload,
+  classifyRunnerError,
   executePlanCrossCheck,
   executeVerifierReview,
   runHeuristicStaticReview,
@@ -68,9 +70,10 @@ function synthesizeConsensusVerdict(
     verdict = 'ESCALATE';
   }
 
+  const completed = reviews.filter((r) => !r.error || r.errorKind === 'parse');
   const confidence =
-    reviews.length > 0
-      ? Number((reviews.reduce((sum, r) => sum + r.confidence, 0) / reviews.length).toFixed(2))
+    completed.length > 0
+      ? Number((completed.reduce((sum, r) => sum + r.confidence, 0) / completed.length).toFixed(2))
       : 0;
 
   return { verdict, confidence, blockingFindings, nonBlockingNotes };
@@ -84,6 +87,7 @@ function renderReportMarkdown(artifact: CrossCheckConsensusArtifact): string {
     `- **Mode:** \`${artifact.mode}\``,
     `- **Repository:** \`${artifact.repoPath}\``,
     `- **Consensus Verdict:** **${artifact.consensusVerdict}** (confidence: ${artifact.confidence})`,
+    `- **Execution Status:** \`${artifact.executionStatus ?? 'ok'}\``,
     `- **Builder Identity:** \`${artifact.builderModelId}\``,
     `- **Verifier Models:** ${artifact.verifierModelIds.map((m) => `\`${m}\``).join(', ')}`,
     `- **Blind Payload Enforced:** ${artifact.blindPayloadVerified ? 'YES' : 'NO'}`,
@@ -283,8 +287,11 @@ export async function runCrossCheck(
 
   let reviews: AdversarialReviewResult[];
   let planCheck: CrossCheckConsensusArtifact['planCheck'];
+  let executionStatus: CrossCheckExecutionStatus;
+  const verifierModelIds = verifiers.map((v) => v.id);
 
   if (mode === 'plan') {
+    executionStatus = verifiers.every((v) => v.kind === 'local') ? 'local-only' : 'ok';
     const drafter =
       availableRunners.find((r) => r.id === builderModelId) ?? verifiers[0];
     const critic = verifiers[0];
@@ -315,19 +322,48 @@ export async function runCrossCheck(
       },
     ];
   } else if (escalationNote) {
+    executionStatus = 'no-credentials';
     const base = runHeuristicStaticReview(blindPayload, 'local:heuristic-static');
     reviews = [
       {
         ...base,
-        verdict: 'ESCALATE',
+        verdict: base.verdict === 'REQUEST_CHANGES' ? 'REQUEST_CHANGES' : 'ESCALATE',
         nonBlockingNotes: [escalationNote, ...base.nonBlockingNotes],
         rawSummary: escalationNote,
       },
     ];
   } else {
+    const onlyLocal = verifiers.every((v) => v.kind === 'local');
     reviews = await Promise.all(
       verifiers.map((v) => executeVerifierReview(v, blindPayload, repoPath)),
     );
+    if (onlyLocal) {
+      executionStatus = 'local-only';
+    } else {
+      const healthyExternal = reviews.filter((r) => !r.error);
+      if (healthyExternal.length > 0) {
+        executionStatus = 'ok';
+      } else {
+        const hasAuthErr = reviews.some(
+          (r) =>
+            r.errorKind === 'auth' ||
+            (r.error ? classifyRunnerError(r.error) === 'auth' : false),
+        );
+        executionStatus = hasAuthErr ? 'auth-error' : 'runner-error';
+        const fallback = runHeuristicStaticReview(blindPayload, 'local:heuristic-static');
+        reviews.push({
+          ...fallback,
+          verdict: fallback.verdict === 'REQUEST_CHANGES' ? 'REQUEST_CHANGES' : 'ESCALATE',
+          nonBlockingNotes: [
+            `External verifiers failed (${executionStatus}); ran local:heuristic-static fallback audit.`,
+            ...fallback.nonBlockingNotes,
+          ],
+        });
+        if (!verifierModelIds.includes('local:heuristic-static')) {
+          verifierModelIds.push('local:heuristic-static');
+        }
+      }
+    }
   }
 
   const consensus = synthesizeConsensusVerdict(gatesPassed, reviews);
@@ -361,9 +397,10 @@ export async function runCrossCheck(
     repoPath,
     createdAt: new Date().toISOString(),
     builderModelId,
-    verifierModelIds: verifiers.map((v) => v.id),
+    verifierModelIds,
     blindPayloadVerified,
     selfReviewAllowed: Boolean(options.allowSelfReview),
+    executionStatus,
     consensusVerdict: consensus.verdict,
     confidence: consensus.confidence,
     gatesPassed,

@@ -165,7 +165,33 @@ function normalizeVerdict(raw: string | null): ReviewVerdict {
   return 'ESCALATE';
 }
 
-function parseReviewJson(
+export function classifyRunnerError(msg: string): 'auth' | 'execution' {
+  if (
+    /\b(?:http\s*(?:401|403)|status\s*(?:401|403)|401|403|unauthorized|unauthenticated|invalid[_\s-]*api[_\s-]*key|api[_\s-]*key.*not set|not logged in|please log\s*in|authentication|credentials|oauth)\b/i.test(
+      msg,
+    )
+  ) {
+    return 'auth';
+  }
+  return 'execution';
+}
+
+function cleanCliErrorOutput(stderr: string, stdout: string): string {
+  const combined = [stderr, stdout]
+    .filter((s) => s.trim().length > 0)
+    .join('\n')
+    .replace(
+      /^\s*Warning:\s+(?:Basic terminal detected|256-color support not detected).*$/gim,
+      '',
+    )
+    .split('\n')
+    .map((line) => line.trim())
+    .filter((line) => line.length > 0)
+    .join(' | ');
+  return sanitizeSecrets(combined.slice(-300), 240);
+}
+
+export function parseReviewJson(
   rawText: string,
   runnerId: string,
   durationMs: number,
@@ -187,12 +213,30 @@ function parseReviewJson(
       nonBlockingNotes: ['Model returned non-JSON output; escalated for human review.'],
       durationMs,
       rawSummary: sanitizeSecrets(rawText, 300),
+      errorKind: 'parse',
     };
   }
 
   try {
-    const parsed = parseJsonUnknown(rawText.slice(start, end + 1));
-    if (!isRecord(parsed)) throw new Error('Not an object');
+    const rawParsed = parseJsonUnknown(rawText.slice(start, end + 1));
+    if (!isRecord(rawParsed)) throw new Error('Not an object');
+    let parsed: Record<string, unknown> = rawParsed;
+
+    // Unwrap CLI JSON envelopes (claude --output-format json / gemini -o json)
+    if (getString(parsed, 'verdict') === null) {
+      const innerText = getString(parsed, 'result') ?? getString(parsed, 'response');
+      if (innerText) {
+        const innerStart = innerText.indexOf('{');
+        const innerEnd = innerText.lastIndexOf('}');
+        if (innerStart !== -1 && innerEnd > innerStart) {
+          const unwrapped = parseJsonUnknown(innerText.slice(innerStart, innerEnd + 1));
+          if (isRecord(unwrapped)) {
+            parsed = unwrapped;
+          }
+        }
+      }
+    }
+
     const axesRaw = parsed['axes'];
     const axesObj = isRecord(axesRaw) ? axesRaw : {};
     const rawFindings = Array.isArray(parsed['blockingFindings']) ? parsed['blockingFindings'] : [];
@@ -241,6 +285,7 @@ function parseReviewJson(
       durationMs,
       rawSummary: sanitizeSecrets(rawText, 300),
       error: err instanceof Error ? err.message : String(err),
+      errorKind: 'parse',
     };
   }
 }
@@ -342,7 +387,9 @@ async function runHttpProvider(
   if (runner.provider === 'anthropic') {
     const apiKey = process.env['ANTHROPIC_API_KEY'];
     if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set');
-    const res = await fetch('https://api.anthropic.com/v1/messages', {
+    const endpoint =
+      process.env['ALCHM_ANTHROPIC_API_URL'] || 'https://api.anthropic.com/v1/messages';
+    const res = await fetch(endpoint, {
       method: 'POST',
       headers: {
         'x-api-key': apiKey,
@@ -467,7 +514,11 @@ async function runCliProvider(
       stdin: prompt,
     });
     if (res.exitCode !== 0 || res.timedOut) {
-      throw new Error(res.timedOut ? 'claude CLI timed out' : `claude CLI exit ${res.exitCode}: ${sanitizeSecrets(res.stderr, 200)}`);
+      throw new Error(
+        res.timedOut
+          ? 'claude CLI timed out'
+          : `claude CLI exit ${res.exitCode}: ${cleanCliErrorOutput(res.stderr, res.stdout)}`,
+      );
     }
     return res.stdout;
   }
@@ -478,18 +529,39 @@ async function runCliProvider(
       timeoutMs: runner.timeoutMs,
     });
     if (res.exitCode !== 0 || res.timedOut) {
-      throw new Error(res.timedOut ? 'codex CLI timed out' : `codex CLI exit ${res.exitCode}: ${sanitizeSecrets(res.stderr, 200)}`);
+      throw new Error(
+        res.timedOut
+          ? 'codex CLI timed out'
+          : `codex CLI exit ${res.exitCode}: ${cleanCliErrorOutput(res.stderr, res.stdout)}`,
+      );
     }
     return res.stdout;
   }
 
   if (runner.provider === 'google' && runner.model === 'gemini-cli') {
-    const res = await runSubprocess('gemini', ['-p', prompt.slice(0, 12_000)], {
-      cwd,
-      timeoutMs: runner.timeoutMs,
-    });
+    const res = await runSubprocess(
+      'gemini',
+      [
+        '-p',
+        'Review the blind verifier payload on stdin and output ONLY the requested JSON verdict object.',
+        '--approval-mode',
+        'plan',
+        '--skip-trust',
+        '-o',
+        'text',
+      ],
+      {
+        cwd,
+        timeoutMs: runner.timeoutMs,
+        stdin: prompt,
+      },
+    );
     if (res.exitCode !== 0 || res.timedOut) {
-      throw new Error(res.timedOut ? 'gemini CLI timed out' : `gemini CLI exit ${res.exitCode}: ${sanitizeSecrets(res.stderr, 200)}`);
+      throw new Error(
+        res.timedOut
+          ? 'gemini CLI timed out'
+          : `gemini CLI exit ${res.exitCode}: ${cleanCliErrorOutput(res.stderr, res.stdout)}`,
+      );
     }
     return res.stdout;
   }
@@ -542,6 +614,7 @@ export async function executeVerifierReview(
       durationMs,
       rawSummary: `Execution error: ${msg}`,
       error: msg,
+      errorKind: classifyRunnerError(msg),
     };
   }
 }

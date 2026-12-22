@@ -4,6 +4,25 @@
   "description": "Zero-footprint codebase diagnostics, monotonic debt ratchets, token-compressed agent handoffs, and blind cross-model verification.",
   "type": "module",
   "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/gregcastro23/AlchmHackStation.git",
+    "directory": "packages/crucible"
+  },
+  "homepage": "https://github.com/gregcastro23/AlchmHackStation/tree/main/packages/crucible#readme",
+  "bugs": {
+    "url": "https://github.com/gregcastro23/AlchmHackStation/issues"
+  },
+  "keywords": [
+    "alchm",
+    "crucible",
+    "codebase-health",
+    "typescript",
+    "ratchet",
+    "static-analysis",
+    "ai-agents",
+    "cli"
+  ],
   "bin": {
     "crucible": "dist/cli.mjs",
     "alchm": "dist/cli.mjs"
