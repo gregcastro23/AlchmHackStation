@@ -540,7 +540,7 @@ export async function verifyAgainstBaseline(
             checks: [],
           },
           metrics: baseline.metrics,
-          health: baseline.health,
+          health: { ...baseline.health, overall: cached.healthOverall },
           durationMs: 0,
         };
         return {

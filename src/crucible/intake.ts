@@ -1,6 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import ts from 'typescript';
 import type {
   GhostFileCandidate,
   IntakeSnapshot,
@@ -401,17 +402,32 @@ async function discoverStack(repoPath: string, datalessSet: ReadonlySet<string>)
     tsconfigFiles.push(name);
     if (name === 'tsconfig.json' && !datalessSet.has(name)) {
       try {
-        const parsed = parseJsonUnknown(await fs.readFile(full, 'utf8'));
+        const rawText = await fs.readFile(full, 'utf8');
+        const parsedResult = ts.parseConfigFileTextToJson(name, rawText);
+        const parsed: unknown = parsedResult.config;
         if (isRecord(parsed) && Array.isArray(parsed['references'])) {
           for (const ref of parsed['references']) {
-            if (isRecord(ref)) {
-              const refPath = getString(ref, 'path');
-              if (refPath) tsconfigReferences.push(refPath);
+            if (!isRecord(ref)) continue;
+            const refPath = getString(ref, 'path');
+            if (!refPath) continue;
+            const cleanRef = refPath.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+            const absRef = path.join(repoPath, cleanRef);
+            const nestedCfg = path.join(absRef, 'tsconfig.json');
+            let isDir = false;
+            try {
+              isDir = (await fs.stat(absRef)).isDirectory();
+            } catch {
+              isDir = false;
+            }
+            if (isDir && (await pathExists(nestedCfg))) {
+              tsconfigReferences.push(`${cleanRef}/tsconfig.json`);
+            } else {
+              tsconfigReferences.push(refPath);
             }
           }
         }
       } catch {
-        // Ignore comments/trailing commas in tsconfig.json
+        // Ignore unparseable tsconfig.json
       }
     }
   }

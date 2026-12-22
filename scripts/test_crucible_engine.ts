@@ -1321,6 +1321,124 @@ await test('standalone @alchm/crucible bundle runs bare under both Bun and Node 
   }
 });
 
+// 27. Solution-style monorepo tsconfig ("files": [], "references") & live health parity
+await test('monorepo solution-style tsconfig scans packages/*/src and keeps live health consistent', async () => {
+  const monoDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-mono-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-mono-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  try {
+    await fs.mkdir(path.join(monoDir, 'packages', 'api', 'src'), { recursive: true });
+    await fs.mkdir(path.join(monoDir, 'packages', 'core', 'src'), { recursive: true });
+    await fs.writeFile(
+      path.join(monoDir, 'package.json'),
+      JSON.stringify({ name: 'oss-monorepo', private: true, workspaces: ['packages/*'] }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(path.join(monoDir, 'pnpm-lock.yaml'), 'lockfileVersion: 9.0\n', 'utf8');
+    await fs.writeFile(
+      path.join(monoDir, 'tsconfig.json'),
+      '{\n  // Solution-style root config\n  "files": [],\n  "references": [\n    { "path": "./packages/core" },\n    { "path": "./packages/api" }\n  ]\n}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'api', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: '.', paths: { '@api/*': ['./src/*'] } } }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'core', 'tsconfig.json'),
+      JSON.stringify({ compilerOptions: { baseUrl: '.' } }, null, 2),
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'api', 'src', 'index.ts'),
+      'import { greet } from "@api/helper";\nconsole.log(greet());\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'api', 'src', 'helper.ts'),
+      'export function greet(): string { return "hi"; }\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(monoDir, 'packages', 'core', 'src', 'orphan.ts'),
+      'export const unused = 42;\n',
+      'utf8',
+    );
+    await git(monoDir, ['init']);
+    await git(monoDir, ['config', 'user.email', 'test@alchm.local']);
+    await git(monoDir, ['config', 'user.name', 'Crucible Test']);
+    await git(monoDir, ['add', '.']);
+    await git(monoDir, ['commit', '-m', 'init monorepo']);
+
+    const intake = await inspectCodebase(monoDir);
+    assert.deepEqual(intake.stack.tsconfigReferences, [
+      'packages/core/tsconfig.json',
+      'packages/api/tsconfig.json',
+    ]);
+    const deadRes = await scanDeadModules(monoDir);
+    assert.ok(!deadRes.deadModules.includes('packages/api/src/helper.ts'), 'scoped @api/* alias must keep helper alive');
+    assert.ok(deadRes.deadModules.includes('packages/core/src/orphan.ts'), 'orphan in packages/core/src must be caught');
+    const monoDiag = await runColdStartDiagnostic(monoDir, { skipToolchain: true });
+    assert.ok(monoDiag.totalFiles >= 6);
+
+    // Part B: live health parity when new clean files dilute defect density
+    const dir = await createTempRepo('health-parity');
+    try {
+      await fs.writeFile(
+        path.join(dir, 'src', 'casts.ts'),
+        Array.from({ length: 12 }, (_, i) => `export const a${i} = (null as any);`).join('\n') + '\n',
+        'utf8',
+      );
+      await fs.writeFile(
+        path.join(dir, 'src', 'main.ts'),
+        'import { compute } from "./compute";\nimport { a0 } from "./casts";\nconsole.log(compute(1), a0);\n',
+        'utf8',
+      );
+      await git(dir, ['add', '.']);
+      await git(dir, ['commit', '-m', 'seed casts']);
+      const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+      const xml = await compileNextSessionPrompt({ repoPath: dir, intake: live.intake, baseline: artifact });
+      await fs.writeFile(path.join(dir, 'NEXT_SESSION_PROMPT.md'), xml, 'utf8');
+      await git(dir, ['add', '.alchm/baselines/crucible-baseline.json', 'NEXT_SESSION_PROMPT.md']);
+      await git(dir, ['commit', '-m', 'baseline']);
+
+      // Add 140 clean files to raise density-normalized health without lowering raw cast counts
+      const imports: string[] = [];
+      for (let i = 0; i < 140; i += 1) {
+        const name = `clean_${i}`;
+        await fs.writeFile(path.join(dir, 'src', `${name}.ts`), `export const ${name} = ${i};\n`, 'utf8');
+        imports.push(`import { ${name} } from "./${name}";`);
+      }
+      await fs.writeFile(
+        path.join(dir, 'src', 'main.ts'),
+        `${imports.join('\n')}\nimport { compute } from "./compute";\nimport { a0 } from "./casts";\nconsole.log(compute(1), a0, clean_0);\n`,
+        'utf8',
+      );
+      await git(dir, ['add', '.']);
+      await git(dir, ['commit', '-m', 'add clean modules']);
+
+      const scan = await runColdStartDiagnostic(dir, { skipToolchain: true });
+      const checkUncached = await runCrucibleCheck(dir, { noCache: true });
+      const seal = await runCrucibleSeal(dir, { skipToolchain: true, noCache: true });
+      const verifyCached = await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+
+      assert.ok(scan.health.overall > artifact.health.overall, 'expected density health to improve');
+      assert.equal(checkUncached.healthOverall, scan.health.overall, 'check health must match scan health');
+      assert.equal(seal.healthOverall, scan.health.overall, 'seal health must match scan health');
+      assert.equal(verifyCached.live.health.overall, scan.health.overall, 'cached verify health must match scan health');
+    } finally {
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(monoDir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.passed);
 console.log(`\nSummary: ${results.length - failed.length} / ${results.length} passed.\n`);
 process.exit(failed.length === 0 ? 0 : 1);

@@ -61,6 +61,7 @@ interface AliasRule {
   prefix: string;
   suffix: string;
   targets: string[];
+  scopeDir?: string;
 }
 
 export interface TsconfigGraphConfig {
@@ -68,6 +69,37 @@ export interface TsconfigGraphConfig {
   aliases: AliasRule[];
   excludeGlobs: string[];
   hasProjectReferences: boolean;
+}
+
+async function discoverSubprojectTsconfigs(
+  repoPath: string,
+  rootRefs: readonly string[],
+): Promise<string[]> {
+  const configs = new Set<string>();
+  for (const ref of rootRefs) {
+    const clean = ref.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+    if (!clean) continue;
+    const candidateFile = clean.endsWith('.json') ? clean : `${clean}/tsconfig.json`;
+    if (await pathExists(path.join(repoPath, candidateFile))) {
+      configs.add(candidateFile);
+    }
+  }
+  const pkgsDir = path.join(repoPath, 'packages');
+  if (await pathExists(pkgsDir)) {
+    try {
+      const entries = await fs.readdir(pkgsDir, { withFileTypes: true });
+      for (const entry of entries) {
+        if (!entry.isDirectory()) continue;
+        const relCfg = `packages/${entry.name}/tsconfig.json`;
+        if (await pathExists(path.join(repoPath, relCfg))) {
+          configs.add(relCfg);
+        }
+      }
+    } catch {
+      // Ignore unreadable packages dir
+    }
+  }
+  return [...configs].sort((a, b) => a.localeCompare(b));
 }
 
 export async function loadTsconfigGraphConfig(
@@ -78,6 +110,7 @@ export async function loadTsconfigGraphConfig(
   const aliases: AliasRule[] = [];
   const excludeGlobs: string[] = [];
   let hasProjectReferences = false;
+  const rootRefs: string[] = [];
 
   for (const cfgName of ['tsconfig.json', 'tsconfig.app.json']) {
     if (datalessSet.has(cfgName)) continue;
@@ -93,6 +126,14 @@ export async function loadTsconfigGraphConfig(
       const cfgHasRefs = Array.isArray(refs) && refs.length > 0;
       if (cfgName === 'tsconfig.json') {
         hasProjectReferences = cfgHasRefs;
+        if (Array.isArray(refs)) {
+          for (const ref of refs) {
+            if (isRecord(ref)) {
+              const refPath = getString(ref, 'path');
+              if (refPath) rootRefs.push(refPath);
+            }
+          }
+        }
         // Only apply root tsconfig exclude globs repo-wide when it is NOT a solution-style references file
         if (!cfgHasRefs) {
           for (const glob of getStringArray(parsed, 'exclude')) {
@@ -131,6 +172,53 @@ export async function loadTsconfigGraphConfig(
       }
     } catch {
       // Ignore unparseable tsconfig
+    }
+  }
+
+  // Load scoped path aliases from solution-style referenced subprojects & packages/*/tsconfig.json
+  const subConfigs = await discoverSubprojectTsconfigs(repoPath, rootRefs);
+  for (const subRel of subConfigs) {
+    if (subRel === 'tsconfig.json' || subRel === 'tsconfig.app.json' || datalessSet.has(subRel)) continue;
+    const subAbs = path.join(repoPath, subRel);
+    const scopeDir = path.posix.dirname(subRel).replace(/^\.\//, '').replace(/\/+$/, '');
+    const normalizedScope = scopeDir === '.' ? '' : scopeDir;
+    try {
+      const rawText = await fs.readFile(subAbs, 'utf8');
+      const parsedResult = ts.parseConfigFileTextToJson(subRel, rawText);
+      const parsed: unknown = parsedResult.config;
+      if (!isRecord(parsed)) continue;
+      const co = parsed['compilerOptions'];
+      if (!isRecord(co)) continue;
+      const subBaseRaw = getString(co, 'baseUrl') ?? '';
+      const subBaseClean = subBaseRaw.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+      const subBase = subBaseClean === '.' ? '' : subBaseClean;
+      const pathsObj = co['paths'];
+      if (!isRecord(pathsObj)) continue;
+      for (const [pattern, targetList] of Object.entries(pathsObj)) {
+        if (!Array.isArray(targetList)) continue;
+        const targets = targetList
+          .filter((t): t is string => typeof t === 'string')
+          .map((t) => {
+            const cleanT = t.replace(/\\/g, '/').replace(/^\.\//, '');
+            const withSubBase = subBase ? path.posix.join(subBase, cleanT) : cleanT;
+            return normalizedScope
+              ? path.posix.normalize(path.posix.join(normalizedScope, withSubBase))
+              : path.posix.normalize(withSubBase);
+          });
+        const starIdx = pattern.indexOf('*');
+        if (starIdx === -1) {
+          aliases.push({ prefix: pattern, suffix: '', targets, scopeDir: normalizedScope });
+        } else {
+          aliases.push({
+            prefix: pattern.slice(0, starIdx),
+            suffix: pattern.slice(starIdx + 1),
+            targets,
+            scopeDir: normalizedScope,
+          });
+        }
+      }
+    } catch {
+      // Ignore unparseable subproject tsconfig
     }
   }
 
@@ -283,14 +371,17 @@ function resolveImportSpecifier(
   }
 
   for (const rule of aliases) {
+    if (rule.scopeDir && !fromRel.startsWith(`${rule.scopeDir}/`)) continue;
     if (normalizedSpec.startsWith(rule.prefix) && normalizedSpec.endsWith(rule.suffix)) {
       const endOffset = rule.suffix.length > 0 ? normalizedSpec.length - rule.suffix.length : normalizedSpec.length;
       const wildcard = normalizedSpec.slice(rule.prefix.length, endOffset);
       for (const target of rule.targets) {
         const replaced = target.includes('*') ? target.replace('*', wildcard) : target;
-        const joined = baseUrl
-          ? path.posix.normalize(path.posix.join(baseUrl, replaced))
-          : path.posix.normalize(replaced);
+        const joined = rule.scopeDir
+          ? path.posix.normalize(replaced)
+          : baseUrl
+            ? path.posix.normalize(path.posix.join(baseUrl, replaced))
+            : path.posix.normalize(replaced);
         const resolved = resolveCandidate(joined, allFilesSet);
         if (resolved) return resolved;
       }
@@ -334,9 +425,12 @@ function isStaticEntrySeed(relPath: string): boolean {
   if (/^src\/(?:main|index|polyfill-entry|[^/]+-main)\.[cm]?[jt]sx?$/i.test(norm)) {
     return true;
   }
+  if (/^packages\/[^/]+\/(?:src\/)?(?:main|index)\.[cm]?[jt]sx?$/i.test(norm)) {
+    return true;
+  }
   // Next.js root conventions: middleware, proxy (Next 16), instrumentation, pages router
-  if (/^(?:src\/)?(?:middleware|proxy|instrumentation)\.[cm]?[jt]sx?$/i.test(norm)) return true;
-  if (/^(?:src\/)?pages\/.*\.[cm]?[jt]sx?$/i.test(norm)) return true;
+  if (/^(?:packages\/[^/]+\/)?(?:src\/)?(?:middleware|proxy|instrumentation)\.[cm]?[jt]sx?$/i.test(norm)) return true;
+  if (/^(?:packages\/[^/]+\/)?(?:src\/)?pages\/.*\.[cm]?[jt]sx?$/i.test(norm)) return true;
   // Next.js App Router conventions (DO NOT blindly seed "use server" action files!)
   if (
     /(?:^|\/)app\/(?:.*\/)?(?:page|layout|route|loading|error|global-error|not-found|template|default|opengraph-image|twitter-image|icon|apple-icon|sitemap|robots|manifest)\.[cm]?[jt]sx?$/i.test(
@@ -436,37 +530,55 @@ export async function scanDeadModules(
     }
   }
 
-  // Seed from package.json bin/main/module/exports AND scripts command file paths
-  const pkgPath = path.join(repoPath, 'package.json');
-  if (await pathExists(pkgPath)) {
+  const seedPackageManifest = async (pkgRelDir: string): Promise<void> => {
+    const pkgAbs = pkgRelDir ? path.join(repoPath, pkgRelDir, 'package.json') : path.join(repoPath, 'package.json');
+    if (!(await pathExists(pkgAbs))) return;
     try {
-      const parsed = parseJsonUnknown(await fs.readFile(pkgPath, 'utf8'));
-      if (isRecord(parsed)) {
-        const entryStrings: string[] = [];
-        for (const field of ['main', 'module', 'bin', 'exports']) {
-          collectPackageJsonEntryStrings(parsed[field], entryStrings);
-        }
-        for (const entry of entryStrings) {
-          const resolved = resolveCandidate(entry, allFilesSet);
-          if (resolved) seeds.add(resolved);
-        }
-        const scriptsObj = parsed['scripts'];
-        if (isRecord(scriptsObj)) {
-          const scriptPathRe = /(?:^|\s|['"])(?:\.\/)?((?:src|scripts|bin)\/[\w./-]+\.[cm]?[jt]sx?)\b/g;
-          for (const cmd of Object.values(scriptsObj)) {
-            if (typeof cmd !== 'string') continue;
-            let sm: RegExpExecArray | null = scriptPathRe.exec(cmd);
-            while (sm) {
-              const resolved = resolveCandidate(sm[1], allFilesSet);
-              if (resolved) seeds.add(resolved);
-              sm = scriptPathRe.exec(cmd);
-            }
-            scriptPathRe.lastIndex = 0;
+      const parsed = parseJsonUnknown(await fs.readFile(pkgAbs, 'utf8'));
+      if (!isRecord(parsed)) return;
+      const entryStrings: string[] = [];
+      for (const field of ['main', 'module', 'bin', 'exports']) {
+        collectPackageJsonEntryStrings(parsed[field], entryStrings);
+      }
+      for (const entry of entryStrings) {
+        const cleanEntry = entry.replace(/^\.\//, '');
+        const candidate = pkgRelDir ? path.posix.join(pkgRelDir, cleanEntry) : cleanEntry;
+        const resolved = resolveCandidate(candidate, allFilesSet);
+        if (resolved) seeds.add(resolved);
+      }
+      const scriptsObj = parsed['scripts'];
+      if (isRecord(scriptsObj)) {
+        const scriptPathRe = /(?:^|\s|['"])(?:\.\/)?((?:src|scripts|bin)\/[\w./-]+\.[cm]?[jt]sx?)\b/g;
+        for (const cmd of Object.values(scriptsObj)) {
+          if (typeof cmd !== 'string') continue;
+          let sm: RegExpExecArray | null = scriptPathRe.exec(cmd);
+          while (sm) {
+            const candidate = pkgRelDir ? path.posix.join(pkgRelDir, sm[1]) : sm[1];
+            const resolved = resolveCandidate(candidate, allFilesSet);
+            if (resolved) seeds.add(resolved);
+            sm = scriptPathRe.exec(cmd);
           }
+          scriptPathRe.lastIndex = 0;
         }
       }
     } catch {
       // Ignore malformed package.json
+    }
+  };
+
+  // Seed from root package.json AND workspace packages/*/package.json
+  await seedPackageManifest('');
+  const pkgsRoot = path.join(repoPath, 'packages');
+  if (await pathExists(pkgsRoot)) {
+    try {
+      const entries = await fs.readdir(pkgsRoot, { withFileTypes: true });
+      for (const entry of entries) {
+        if (entry.isDirectory()) {
+          await seedPackageManifest(`packages/${entry.name}`);
+        }
+      }
+    } catch {
+      // Ignore unreadable packages dir
     }
   }
 
@@ -526,10 +638,13 @@ export async function scanDeadModules(
     }
   }
 
+  const isDeadCandidateRoot = (file: string): boolean =>
+    file.startsWith('src/') || /^packages\/[^/]+\/src\//.test(file);
+
   const deadModules = codeFiles
     .filter(
       (file) =>
-        file.startsWith('src/') &&
+        isDeadCandidateRoot(file) &&
         !file.endsWith('.d.ts') &&
         !isTestFile(file) &&
         !matchesGlobList(file, tsconfig.excludeGlobs) &&

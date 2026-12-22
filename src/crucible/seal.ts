@@ -224,6 +224,7 @@ export async function runCrucibleSeal(
   }
 
   const passed = violations.length === 0;
+  const liveHealthOverall = ratchetWritten ? activeBaseline.health.overall : report.live.health.overall;
   const postTreeState = await computeWorkspaceTreeState(repoPath, activeBaseline.sealSha256);
 
   if (passed) {
@@ -235,7 +236,7 @@ export async function runCrucibleSeal(
       headSha: postTreeState.headSha,
       baselineSeal: postTreeState.baselineSeal,
       passed: true,
-      healthOverall: activeBaseline.health.overall,
+      healthOverall: liveHealthOverall,
       eslintWarnings: report.live.metrics.eslintWarnings,
       baselineWarnings: activeBaseline.metrics.eslintWarnings,
       diffViolations: 0,
@@ -250,7 +251,7 @@ export async function runCrucibleSeal(
     handoffCompiled,
     receiptKind: postTreeState.treeKind,
     durationMs: Date.now() - startedAt,
-    healthOverall: activeBaseline.health.overall,
+    healthOverall: liveHealthOverall,
     sealSha256: activeBaseline.sealSha256,
     eslintWarnings: report.live.metrics.eslintWarnings,
     baselineWarnings: activeBaseline.metrics.eslintWarnings,

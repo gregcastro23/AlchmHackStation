@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
+import ts from 'typescript';
 import type {
+  CrucibleBaselineArtifact,
   CrucibleCheckReport,
   FormattedViolation,
   MetricDelta,
@@ -10,12 +12,15 @@ import { resolveRepoCacheDir } from './cachePaths';
 import {
   getNumber,
   getString,
+  isNonProductionPath,
   isRecord,
   parseJsonUnknown,
   pathExists,
   runSubprocess,
+  walkRepoFiles,
 } from './fsWalk';
-import { computeBaselineSeal, readBaselineArtifact } from './ratchet';
+import { matchesGlobList } from './riskPolicy';
+import { computeBaselineSeal, computeHealthBreakdown, readBaselineArtifact } from './ratchet';
 import {
   computeWorkspaceTreeState,
   isEphemeralCrucibleCachePath,
@@ -25,7 +30,7 @@ import {
 import { runDiffGuard } from './diffGuard';
 import { verifyScannerWitnesses } from './witness';
 import { scanSourceWireBoundaries } from './scanners/wireBoundaryScanner';
-import { scanDeadModules } from './scanners/deadModuleScanner';
+import { scanDeadModules, loadTsconfigGraphConfig } from './scanners/deadModuleScanner';
 import { DEFAULT_HANDOFF_FILENAME, verifyNextSessionPrompt } from './handoff';
 import { recordLocalSavingsEvent } from './cloud';
 
@@ -205,7 +210,9 @@ async function runIncrementalTypecheck(
 
   const refs: string[] = [];
   try {
-    const parsed = parseJsonUnknown(await fs.readFile(rootCfg, 'utf8'));
+    const rawText = await fs.readFile(rootCfg, 'utf8');
+    const parsedResult = ts.parseConfigFileTextToJson('tsconfig.json', rawText);
+    const parsed: unknown = parsedResult.config;
     if (isRecord(parsed) && Array.isArray(parsed['references'])) {
       for (const ref of parsed['references']) {
         if (isRecord(ref)) {
@@ -215,7 +222,7 @@ async function runIncrementalTypecheck(
       }
     }
   } catch {
-    // Non-strict tsconfig with comments -> single-project mode
+    // Non-strict tsconfig -> single-project mode
   }
 
   const violations: FormattedViolation[] = [];
@@ -321,6 +328,29 @@ async function runChangedFilesEslint(
   return { errors, warnings, violations };
 }
 
+async function computeLiveBaselineHealth(
+  repoPath: string,
+  baseline: CrucibleBaselineArtifact | null,
+): Promise<number> {
+  if (!baseline) return 100;
+  try {
+    const [files, tsconfig] = await Promise.all([
+      walkRepoFiles(repoPath, { extensions: new Set(['.ts', '.tsx', '.mts', '.cts']) }),
+      loadTsconfigGraphConfig(repoPath, new Set()),
+    ]);
+    let prodCount = 0;
+    for (const rel of files) {
+      if (rel.endsWith('.d.ts')) continue;
+      if (isNonProductionPath(rel)) continue;
+      if (tsconfig.excludeGlobs.length > 0 && matchesGlobList(rel, tsconfig.excludeGlobs)) continue;
+      prodCount += 1;
+    }
+    return computeHealthBreakdown(baseline.metrics, prodCount).overall;
+  } catch {
+    return baseline.health.overall;
+  }
+}
+
 export async function runCrucibleCheck(
   rawRepoPath: string,
   options: CrucibleCheckOptions = {},
@@ -330,7 +360,6 @@ export async function runCrucibleCheck(
   const baseline = await readBaselineArtifact(repoPath);
   const baselineSeal = baseline?.sealSha256 ?? 'NO_BASELINE';
   const baselineWarnings = baseline?.metrics.eslintWarnings ?? 0;
-  const healthOverall = baseline?.health.overall ?? 100;
 
   const treeState = await computeWorkspaceTreeState(repoPath, baselineSeal);
 
@@ -366,6 +395,7 @@ export async function runCrucibleCheck(
     }
   }
 
+  const healthOverall = await computeLiveBaselineHealth(repoPath, baseline);
   const regressions: MetricDelta[] = [];
   const violations: FormattedViolation[] = [];
 
