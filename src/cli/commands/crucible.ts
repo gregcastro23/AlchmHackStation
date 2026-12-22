@@ -51,6 +51,13 @@ import {
 import type { FormattedViolation } from '../../crucible/types';
 
 function getFlagValue(args: readonly string[], flag: string): string | undefined {
+  const eqPrefix = `${flag}=`;
+  for (const a of args) {
+    if (a.startsWith(eqPrefix)) {
+      const val = a.slice(eqPrefix.length);
+      return val.length > 0 ? val : undefined;
+    }
+  }
   const idx = args.indexOf(flag);
   if (idx === -1) return undefined;
   const next = args[idx + 1];
@@ -77,7 +84,7 @@ export async function runCrucibleCommand(rawArgs: string[]): Promise<void> {
   const noCache = hasFlag(args, '--no-cache');
   const prePush = hasFlag(args, '--pre-push');
 
-  if (sub === 'help' || sub === '--help' || sub === '-h') {
+  if (sub === 'help' || hasFlag(args, '--help', '-h')) {
     console.log(`${c.bold('Alchm Crucible CLI')} — Codebase Transmutation, Monotonic Ratchet & Cross-Model Consensus
 
 ${c.bold('Usage:')} alchm crucible <subcommand> [options]

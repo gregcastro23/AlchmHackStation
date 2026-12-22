@@ -228,7 +228,21 @@ export async function compileTaskBrief(
       acceptCmd = 'alchm scan --ci';
     } else if (topic === 'types') {
       const assertScan = await scanAssertions(repoPath);
-      specText = `Reduce production asAny (${assertScan.asAny.production}), asUnknownAs (${assertScan.asUnknownAs.production}), and nonNullBang (${assertScan.nonNullBang.production}) assertions using explicit runtime narrowing.`;
+      const typeCounts: string[] = [];
+      if (assertScan.asAny.production > 0) typeCounts.push(`asAny (${assertScan.asAny.production})`);
+      if (assertScan.asUnknownAs.production > 0) {
+        typeCounts.push(`asUnknownAs (${assertScan.asUnknownAs.production})`);
+      }
+      if (assertScan.nonNullBang.production > 0) {
+        typeCounts.push(`nonNullBang (${assertScan.nonNullBang.production})`);
+      }
+      if (assertScan.singleAs.production > 0) {
+        typeCounts.push(`singleAs (${assertScan.singleAs.production})`);
+      }
+      specText =
+        typeCounts.length > 0
+          ? `Reduce production ${typeCounts.join(', ')} assertions using explicit runtime narrowing.`
+          : 'Reduce production unsafe type assertions using explicit runtime narrowing.';
       for (const h of assertScan.hotspots.filter((x) => !x.isTest).slice(0, 4)) {
         hotspotFiles.push(h.file);
         const abs = path.resolve(resolveRoot, h.file);
@@ -245,10 +259,19 @@ export async function compileTaskBrief(
       }
       acceptCmd = 'alchm check --agent';
     } else {
-      specText =
-        intake.stack.linterKind === 'none'
-          ? 'No linter is configured. Add Biome, Oxlint, or ESLint config and resolve any untracked source files.'
-          : `Resolve untracked source files (${intake.untrackedSourceFiles.length}) and existing ${intake.stack.linterKind ?? 'linter'} warnings with zero new errors.`;
+      const linterLabel = intake.stack.linterKind ?? 'linter';
+      const untrackedCount = intake.untrackedSourceFiles.length;
+      if (intake.stack.linterKind === 'none') {
+        specText =
+          untrackedCount > 0
+            ? `No linter is configured. Add Biome, Oxlint, or ESLint config and resolve ${untrackedCount} untracked source file${untrackedCount === 1 ? '' : 's'}.`
+            : 'No linter is configured. Add Biome, Oxlint, or ESLint config.';
+      } else {
+        specText =
+          untrackedCount > 0
+            ? `Resolve ${untrackedCount} untracked source file${untrackedCount === 1 ? '' : 's'} and existing ${linterLabel} warnings with zero new errors.`
+            : `Resolve existing ${linterLabel} warnings with zero new errors.`;
+      }
       for (const u of intake.untrackedSourceFiles.slice(0, 4)) {
         hotspotFiles.push(u);
         snippetBlocks.push(

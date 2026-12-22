@@ -63,6 +63,17 @@ async function inspectContextBloat(repoPath: string): Promise<ContextBloatSummar
   };
 }
 
+function countNoun(count: number, singular: string, plural = `${singular}s`): string {
+  return `${count} ${count === 1 ? singular : plural}`;
+}
+
+function joinClauses(parts: readonly string[], conjunction = ' & '): string {
+  if (parts.length === 0) return '';
+  if (parts.length === 1) return parts[0] ?? '';
+  if (parts.length === 2) return `${parts[0]}${conjunction}${parts[1]}`;
+  return `${parts.slice(0, -1).join(', ')}${conjunction}${parts[parts.length - 1]}`;
+}
+
 function formatLocationCount(
   sampleFile: string | null,
   sampleLine: number | null,
@@ -123,13 +134,18 @@ export async function runColdStartDiagnostic(
   if (metrics.wireJsonCastsProduction > 0 || metrics.jsonParseCastsProduction > 0) {
     const first = wireCastViolations[0] ?? wireBoundary.violations.find((v) => !v.isTest);
     const totalBoundaryCasts = metrics.wireJsonCastsProduction + metrics.jsonParseCastsProduction;
+    const castBreakdown: string[] = [];
+    if (metrics.wireJsonCastsProduction > 0) {
+      castBreakdown.push(`${metrics.wireJsonCastsProduction} res.json()`);
+    }
+    if (metrics.jsonParseCastsProduction > 0) {
+      castBreakdown.push(`${metrics.jsonParseCastsProduction} JSON.parse()`);
+    }
     risks.push({
       severity: metrics.wireJsonCastsProduction > 0 ? 'critical' : 'warning',
       count: totalBoundaryCasts,
-      label: `${totalBoundaryCasts} unsafe JSON cast${totalBoundaryCasts === 1 ? '' : 's'}`,
-      detail:
-        `${metrics.wireJsonCastsProduction} res.json() / ${metrics.jsonParseCastsProduction} JSON.parse()` +
-        (first ? ` · ${first.file}:${first.line}` : ''),
+      label: countNoun(totalBoundaryCasts, 'unsafe JSON cast'),
+      detail: `${castBreakdown.join(' / ')}${first ? ` · ${first.file}:${first.line}` : ''}`,
       sampleLocation: first ? `${first.file}:${first.line}` : null,
     });
   }
@@ -146,10 +162,19 @@ export async function runColdStartDiagnostic(
   }
 
   if (metrics.eslintErrors > 0 || metrics.eslintWarnings > 0) {
+    const lintParts: string[] = [];
+    if (metrics.eslintErrors > 0) {
+      lintParts.push(countNoun(metrics.eslintErrors, 'lint error'));
+    }
+    if (metrics.eslintWarnings > 0) {
+      lintParts.push(
+        countNoun(metrics.eslintWarnings, lintParts.length > 0 ? 'warning' : 'lint warning'),
+      );
+    }
     risks.push({
       severity: metrics.eslintErrors > 0 ? 'critical' : 'warning',
       count: metrics.eslintErrors + metrics.eslintWarnings,
-      label: `${metrics.eslintErrors} lint error${metrics.eslintErrors === 1 ? '' : 's'}, ${metrics.eslintWarnings} warning${metrics.eslintWarnings === 1 ? '' : 's'}`,
+      label: lintParts.join(', '),
       detail: `Measured via ${linterKind}`,
       sampleLocation: null,
     });
@@ -166,13 +191,35 @@ export async function runColdStartDiagnostic(
   if (metrics.asAnyProduction > 0 || metrics.asUnknownAsProduction > 0) {
     const first = assertions.hotspots.find((h) => !h.isTest);
     const totalUnsafe = metrics.asAnyProduction + metrics.asUnknownAsProduction;
+    const unsafeParts: string[] = [];
+    if (metrics.asAnyProduction > 0) {
+      unsafeParts.push(`${metrics.asAnyProduction} as any`);
+    }
+    if (metrics.asUnknownAsProduction > 0) {
+      unsafeParts.push(`${metrics.asUnknownAsProduction} chained`);
+    }
     risks.push({
       severity: 'warning',
       count: totalUnsafe,
-      label: `${totalUnsafe} unsafe type assertion${totalUnsafe === 1 ? '' : 's'}`,
-      detail:
-        `${metrics.asAnyProduction} as any / ${metrics.asUnknownAsProduction} chained` +
-        (first ? ` · ${first.file}:${first.sampleLine}` : ''),
+      label: countNoun(totalUnsafe, 'unsafe type assertion'),
+      detail: `${unsafeParts.join(' / ')}${first ? ` · ${first.file}:${first.sampleLine}` : ''}`,
+      sampleLocation: first ? `${first.file}:${first.sampleLine}` : null,
+    });
+  } else if (metrics.nonNullBangProduction > 0 || metrics.singleAsProduction > 0) {
+    const first = assertions.hotspots.find((h) => !h.isTest);
+    const totalAssertions = metrics.nonNullBangProduction + metrics.singleAsProduction;
+    const assertionParts: string[] = [];
+    if (metrics.nonNullBangProduction > 0) {
+      assertionParts.push(`${metrics.nonNullBangProduction} non-null !`);
+    }
+    if (metrics.singleAsProduction > 0) {
+      assertionParts.push(`${metrics.singleAsProduction} single-as`);
+    }
+    risks.push({
+      severity: 'warning',
+      count: totalAssertions,
+      label: countNoun(totalAssertions, 'type assertion'),
+      detail: `${assertionParts.join(' / ')}${first ? ` · ${first.file}:${first.sampleLine}` : ''}`,
       sampleLocation: first ? `${first.file}:${first.sampleLine}` : null,
     });
   }
@@ -254,14 +301,17 @@ export async function runColdStartDiagnostic(
       m.jsonParseCastsProduction = 0;
     });
     const parts: string[] = [];
-    if (metrics.unvalidatedRequestBodies > 0) parts.push(`${metrics.unvalidatedRequestBodies} API entrypoint(s)`);
-    if (metrics.wireJsonCastsProduction + metrics.jsonParseCastsProduction > 0) {
-      parts.push(`${metrics.wireJsonCastsProduction + metrics.jsonParseCastsProduction} JSON cast(s)`);
+    if (metrics.unvalidatedRequestBodies > 0) {
+      parts.push(countNoun(metrics.unvalidatedRequestBodies, 'API entrypoint'));
+    }
+    const totalJsonCasts = metrics.wireJsonCastsProduction + metrics.jsonParseCastsProduction;
+    if (totalJsonCasts > 0) {
+      parts.push(countNoun(totalJsonCasts, 'JSON cast'));
     }
     candidates.push({
       topic: 'boundaries',
       pointsGain: gain,
-      summary: `Guard ${parts.join(' & ')} with Zod/runtime parsers`,
+      summary: `Guard ${joinClauses(parts)} with Zod/runtime parsers`,
       command: 'alchm brief --fix boundaries',
     });
   }
@@ -271,10 +321,14 @@ export async function runColdStartDiagnostic(
       m.deadModules = 0;
       m.migrationCollisions = 0;
     });
-    const summary =
-      metrics.migrationCollisions > 0
-        ? `Fix ${metrics.migrationCollisions} migration collision(s) & review ${metrics.deadModules} dead module(s)`
-        : `Remove or wire ${metrics.deadModules} dead module(s) unreachable from routes or scripts`;
+    let summary: string;
+    if (metrics.migrationCollisions > 0 && metrics.deadModules > 0) {
+      summary = `Fix ${countNoun(metrics.migrationCollisions, 'migration collision')} & review ${countNoun(metrics.deadModules, 'dead module')}`;
+    } else if (metrics.migrationCollisions > 0) {
+      summary = `Fix ${countNoun(metrics.migrationCollisions, 'migration collision')}`;
+    } else {
+      summary = `Remove or wire ${countNoun(metrics.deadModules, 'dead module')} unreachable from routes or scripts`;
+    }
     candidates.push({
       topic: 'dead',
       pointsGain: gain,
@@ -297,13 +351,50 @@ export async function runColdStartDiagnostic(
       m.singleAsProduction = 0;
       m.nonNullBangProduction = 0;
     });
+    const includeSingleAs =
+      metrics.asAnyProduction === 0 &&
+      metrics.asUnknownAsProduction === 0 &&
+      metrics.singleAsProduction > 0;
+    const activeCastKinds =
+      (metrics.asAnyProduction > 0 ? 1 : 0) +
+      (metrics.asUnknownAsProduction > 0 ? 1 : 0) +
+      (metrics.nonNullBangProduction > 0 ? 1 : 0) +
+      (includeSingleAs ? 1 : 0);
+    const castParts: string[] = [];
+    let castTotal = 0;
+    if (metrics.asAnyProduction > 0) {
+      castParts.push(
+        activeCastKinds === 1
+          ? countNoun(metrics.asAnyProduction, 'as-any assertion')
+          : `${metrics.asAnyProduction} as-any`,
+      );
+      castTotal += metrics.asAnyProduction;
+    }
+    if (metrics.asUnknownAsProduction > 0) {
+      castParts.push(countNoun(metrics.asUnknownAsProduction, 'chained cast'));
+      castTotal += metrics.asUnknownAsProduction;
+    }
+    if (metrics.nonNullBangProduction > 0) {
+      castParts.push(countNoun(metrics.nonNullBangProduction, 'non-null assertion'));
+      castTotal += metrics.nonNullBangProduction;
+    }
+    if (includeSingleAs) {
+      castParts.push(countNoun(metrics.singleAsProduction, 'single-as type assertion'));
+      castTotal += metrics.singleAsProduction;
+    }
+    const guardPhrase = castTotal === 1 ? 'with a type guard' : 'with type guards';
+    let summary: string;
+    if (metrics.tscErrors > 0 && castParts.length > 0) {
+      summary = `Clear ${countNoun(metrics.tscErrors, 'tsc error')} & replace ${joinClauses(castParts)} ${guardPhrase}`;
+    } else if (metrics.tscErrors > 0) {
+      summary = `Clear ${countNoun(metrics.tscErrors, 'tsc error')}`;
+    } else {
+      summary = `Replace ${joinClauses(castParts)} ${guardPhrase}`;
+    }
     candidates.push({
       topic: 'types',
       pointsGain: gain,
-      summary:
-        metrics.tscErrors > 0
-          ? `Clear ${metrics.tscErrors} tsc error(s) and burn down unsafe casts`
-          : `Replace ${metrics.asAnyProduction} as-any / ${metrics.asUnknownAsProduction} chained cast(s) with type guards`,
+      summary,
       command: 'alchm brief --fix types',
     });
   }
@@ -318,10 +409,22 @@ export async function runColdStartDiagnostic(
       m.eslintWarnings = 0;
       m.untrackedSourceFiles = 0;
     });
+    const hygieneParts: string[] = [];
+    if (metrics.eslintErrors > 0) {
+      hygieneParts.push(countNoun(metrics.eslintErrors, 'lint error'));
+    }
+    if (metrics.eslintWarnings > 0) {
+      hygieneParts.push(
+        countNoun(metrics.eslintWarnings, hygieneParts.length > 0 ? 'warning' : 'lint warning'),
+      );
+    }
+    if (metrics.untrackedSourceFiles > 0) {
+      hygieneParts.push(countNoun(metrics.untrackedSourceFiles, 'untracked source file'));
+    }
     candidates.push({
       topic: 'hygiene',
       pointsGain: gain,
-      summary: `Clean ${metrics.eslintErrors} lint error(s), ${metrics.eslintWarnings} warning(s), ${metrics.untrackedSourceFiles} untracked file(s)`,
+      summary: `Clean ${joinClauses(hygieneParts)}`,
       command: 'alchm brief --fix hygiene',
     });
   } else if (!linterConfigured && intake.stack.hasPackageJson && dependenciesInstalled) {

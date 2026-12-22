@@ -5,15 +5,18 @@
   "type": "module",
   "license": "MIT",
   "bin": {
-    "crucible": "./dist/cli.mjs",
-    "alchm": "./dist/cli.mjs"
+    "crucible": "dist/cli.mjs",
+    "alchm": "dist/cli.mjs"
   },
   "files": [
     "dist",
     "README.md"
   ],
   "engines": {
-    "node": ">=20.11.0"
+    "node": ">=22.0.0"
+  },
+  "publishConfig": {
+    "access": "public"
   },
   "dependencies": {
     "typescript": "^5.9.3 || ^6.0.0"

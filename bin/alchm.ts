@@ -49,11 +49,6 @@ async function main() {
   const command = args[0]?.toLowerCase();
   const subArgs = args.slice(1);
 
-  if (!command || command.startsWith('--repo') || command === '--ci' || command === '--sync') {
-    await runCrucibleCommand(args);
-    return;
-  }
-
   if (command === 'help' || command === '--help' || command === '-h') {
     printHelp();
     return;
@@ -61,6 +56,11 @@ async function main() {
 
   if (command === 'version' || command === '--version' || command === '-v') {
     console.log(`alchm CLI v${VERSION} (protocol: AlchmAgentsSolana / Pentacles)`);
+    return;
+  }
+
+  if (!command || command.startsWith('-')) {
+    await runCrucibleCommand(['scan', ...args]);
     return;
   }
 

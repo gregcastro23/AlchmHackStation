@@ -1439,6 +1439,110 @@ await test('monorepo solution-style tsconfig scans packages/*/src and keeps live
   }
 });
 
+// 28. Leading flag fallthrough to scan & non-zero prescription/risk copy
+await test('leading flags fall through to scan and copy omits zero-count clauses', async () => {
+  const dir = await createTempRepo('flag-fallthrough-copy');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-flag-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const alchmBin = path.join(repoRoot, 'bin', 'alchm.ts');
+  const distBin = path.join(repoRoot, 'packages', 'crucible', 'dist', 'cli.mjs');
+  const nvmNode = '/Users/cookingwithcastro/.nvm/versions/node/v22.23.1/bin/node';
+  const nodeExists = await fs
+    .access(nvmNode)
+    .then(() => true)
+    .catch(() => false);
+  const distRuntime = nodeExists ? nvmNode : 'bun';
+
+  const assertJsonScan = (raw: string, label: string): void => {
+    const parsed: unknown = JSON.parse(raw);
+    assert.ok(parsed !== null && typeof parsed === 'object', `${label} must emit JSON object`);
+    assert.ok('repoName' in parsed && typeof parsed.repoName === 'string', `${label} missing repoName`);
+    assert.ok(
+      'prescriptions' in parsed && Array.isArray(parsed.prescriptions),
+      `${label} missing prescriptions array`,
+    );
+  };
+
+  try {
+    // createTempRepo already seeds exactly 1 single-as cast (x as number) in src/compute.ts,
+    // with 0 asAny, 0 asUnknownAs, 0 nonNullBang, and 0 untracked files.
+    const alchmAgent = await runSubprocess(
+      'bun',
+      [alchmBin, '--agent', '--repo', dir, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(alchmAgent.exitCode, 0, `alchm --agent failed: ${alchmAgent.stderr}`);
+    assert.match(alchmAgent.stdout.trim(), /^SCAN health=\d+/);
+
+    const alchmJson = await runSubprocess(
+      'bun',
+      [alchmBin, '--json', `--repo=${dir}`, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(alchmJson.exitCode, 0, `alchm --json failed: ${alchmJson.stderr}`);
+    assertJsonScan(alchmJson.stdout, 'alchm --json');
+
+    const distAgent = await runSubprocess(
+      distRuntime,
+      [distBin, '--agent', '--repo', dir, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(distAgent.exitCode, 0, `crucible --agent failed: ${distAgent.stderr}`);
+    assert.match(distAgent.stdout.trim(), /^SCAN health=\d+/);
+
+    const distJson = await runSubprocess(
+      distRuntime,
+      [distBin, '--json', `--repo=${dir}`, '--skip-toolchain'],
+      { cwd: repoRoot, timeoutMs: 15_000 },
+    );
+    assert.equal(distJson.exitCode, 0, `crucible --json failed: ${distJson.stderr}`);
+    assertJsonScan(distJson.stdout, 'crucible --json');
+
+    // --help and --version must still print manual/version instead of running a scan
+    const alchmHelp = await runSubprocess('bun', [alchmBin, '--help'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(alchmHelp.exitCode, 0);
+    assert.match(alchmHelp.stdout, /Usage:/);
+    assert.ok(!alchmHelp.stdout.includes('SCAN health='));
+
+    const alchmVer = await runSubprocess('bun', [alchmBin, '--version'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(alchmVer.exitCode, 0);
+    assert.match(alchmVer.stdout, /alchm CLI v/);
+
+    const distHelp = await runSubprocess(distRuntime, [distBin, '--help'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(distHelp.exitCode, 0);
+    assert.match(distHelp.stdout, /Alchm Crucible CLI/);
+    assert.ok(!distHelp.stdout.includes('SCAN health='));
+
+    const distVer = await runSubprocess(distRuntime, [distBin, '--version'], { cwd: repoRoot, timeoutMs: 10_000 });
+    assert.equal(distVer.exitCode, 0);
+    assert.match(distVer.stdout, /@alchm\/crucible v/);
+
+    // Verify non-zero singleAs-only prescription copy and absence of zero-count / "(s)" noise
+    const diag = await runColdStartDiagnostic(dir, { skipToolchain: true });
+    const typesRx = diag.prescriptions.find((p) => p.topic === 'types');
+    assert.ok(typesRx, 'expected types prescription for single-as cast');
+    assert.equal(
+      typesRx.summary,
+      'Replace 1 single-as type assertion with a type guard',
+    );
+    const texts: string[] = [
+      ...diag.risks.flatMap((r) => [r.label, r.detail]),
+      ...diag.prescriptions.map((p) => p.summary),
+    ];
+    for (const text of texts) {
+      assert.equal(/\b0\s+[a-z]/i.test(text), false, `unexpected zero-count phrase in: ${text}`);
+      assert.equal(text.includes('(s)'), false, `unexpected (s) suffix in: ${text}`);
+    }
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.passed);
 console.log(`\nSummary: ${results.length - failed.length} / ${results.length} passed.\n`);
 process.exit(failed.length === 0 ? 0 : 1);

@@ -23,6 +23,11 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (!first || first.startsWith('-')) {
+    await runCrucibleCommand(['scan', ...args]);
+    return;
+  }
+
   await runCrucibleCommand(args);
 }
 
