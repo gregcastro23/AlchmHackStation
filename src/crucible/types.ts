@@ -372,6 +372,8 @@ export interface CompileHandoffOptions {
 
 export interface ColdArchivePreview {
   dryRun: true;
+  repoName: string;
+  baseBranch: string;
   handoffPath: string;
   archivePath: string;
   beforeBytes: number;

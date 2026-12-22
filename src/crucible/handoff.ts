@@ -517,6 +517,15 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
     }
     const archiveSha256 = computeSha256Hex(archiveXml);
     coldArchiveTag = `    <cold_archive path="${COMPLETED_ARCHIVE_REL_PATH}" track_count="${olderEntries.length}" sha256="${archiveSha256}" />\n`;
+  } else if (archivedRawEntries.length > 0) {
+    const refreshedArchive = buildArchiveXml(intake.repoName, archivedRawEntries.map((entry) => ({
+      id: entry.id,
+      raw: normalizeText(entry.raw),
+    })));
+    if (!options.dryRun) {
+      await fs.mkdir(path.dirname(archivePath), { recursive: true });
+      await fs.writeFile(archivePath, refreshedArchive, 'utf8');
+    }
   }
 
   const preservedBootSequence = isExistingXml ? extractXmlTagBlock(existingRaw, 'boot_sequence') : null;
@@ -707,12 +716,28 @@ export async function compileNextSessionPrompt(options: CompileHandoffOptions): 
 
   const normalizedObjectivesBlock = normalizeText(finalObjectivesBlock);
 
+  const existingBaseBranchMatch = isExistingXml
+    ? /<base_branch\b[^>]*>([\s\S]*?)<\/base_branch>/i.exec(existingRaw)
+    : null;
+  const existingBaseBranch = existingBaseBranchMatch
+    ? unescapeXml(existingBaseBranchMatch[1].trim())
+    : '';
+  const candidateCanonical = intake.canonicalBaseBranch ?? intake.branch;
+  const resolvedBaseBranch =
+    intake.defaultBaseRef !== 'HEAD'
+      ? intake.defaultBaseRef.replace(/^origin\//, '')
+      : existingBaseBranch && !existingBaseBranch.startsWith('crucible/')
+        ? existingBaseBranch
+        : candidateCanonical.startsWith('crucible/')
+          ? 'main'
+          : candidateCanonical;
+
   const xml = [
     `<session_handoff version="${escapeXml(version)}" date="${escapeXml(date)}" engine="alchm-crucible">`,
     ``,
     `  <metadata>`,
     `    <repository>${escapeXml(intake.repoName)}</repository>`,
-    `    <base_branch commit="${escapeXml(intake.headSha)}">${escapeXml(intake.canonicalBaseBranch ?? intake.branch)}</base_branch>`,
+    `    <base_branch commit="${escapeXml(intake.headSha)}">${escapeXml(resolvedBaseBranch)}</base_branch>`,
     `    <baseline_seal sha256="${escapeXml(baseline.sealSha256)}" health="${baseline.health.overall}" />`,
     `    <hardware_profile>Apple Silicon / 16 GB Unified Memory</hardware_profile>`,
     `    <runtime_policy>Bun-strict (bun run ..., bunx ..., bun --bun run dev). Never invoke npm or npx. Ports monitored: ${escapeXml(occupiedPorts)}.</runtime_policy>`,
@@ -788,8 +813,15 @@ export async function previewColdArchive(
   const beforeTokensApprox = Math.ceil(beforeBytes / 4);
   const afterTokensApprox = Math.ceil(afterBytes / 4);
 
+  const baseBranchMatch = /<base_branch\b[^>]*>([\s\S]*?)<\/base_branch>/i.exec(previewXml);
+  const baseBranch = baseBranchMatch
+    ? unescapeXml(baseBranchMatch[1].trim())
+    : (options.intake.canonicalBaseBranch ?? options.intake.branch);
+
   return {
     dryRun: true,
+    repoName: options.intake.repoName,
+    baseBranch,
     handoffPath,
     archivePath,
     beforeBytes,
@@ -956,6 +988,7 @@ export async function verifyNextSessionPrompt(
 
   // Check A: forbid machine-local absolute paths (/Users/... or /home/...) & absolute <repository>
   const repoTagMatch = /<repository>([\s\S]*?)<\/repository>/i.exec(content);
+  const seenPaths = new Set<string>();
   if (repoTagMatch) {
     const repoTagVal = unescapeXml(repoTagMatch[1].trim());
     if (
@@ -972,9 +1005,29 @@ export async function verifyNextSessionPrompt(
     }
   }
 
+  const contentWithoutCompleted = content.replace(
+    /<completed_state\b[^>]*>[\s\S]*?<\/completed_state>/gi,
+    '',
+  );
+
+  // Always flag stale /Users/GregCastro paths anywhere in the document
+  if (content.includes('/Users/GregCastro')) {
+    const gregMatch = /\/Users\/GregCastro(?:\/[A-Za-z0-9._-]+)*/.exec(content);
+    const gregRef = gregMatch ? gregMatch[0] : '/Users/GregCastro';
+    if (!seenPaths.has(gregRef)) {
+      seenPaths.add(gregRef);
+      issues.push({
+        kind: 'STALE_PATH',
+        severity: 'error',
+        message: `Stale /Users/GregCastro path found in handoff: ${gregRef}`,
+        ref: gregRef,
+      });
+    }
+  }
+
+  // Flag raw machine-local /Users/ or /home/ paths in newly compiled non-historical inline sections
   const localAbsPathRe = /(?:file:\/\/)?\/(?:Users|home)\/[A-Za-z0-9._-]+(?:\/[A-Za-z0-9._-]+)*/g;
-  const seenPaths = new Set<string>();
-  let pm: RegExpExecArray | null = localAbsPathRe.exec(content);
+  let pm: RegExpExecArray | null = localAbsPathRe.exec(contentWithoutCompleted);
   while (pm) {
     const candidate = pm[0];
     if (!seenPaths.has(candidate)) {
@@ -986,7 +1039,7 @@ export async function verifyNextSessionPrompt(
         ref: candidate,
       });
     }
-    pm = localAbsPathRe.exec(content);
+    pm = localAbsPathRe.exec(contentWithoutCompleted);
   }
 
   // Check B: validate repo-relative <target_files> inside <next_horizon_backlog>
@@ -1013,10 +1066,6 @@ export async function verifyNextSessionPrompt(
   }
 
   // Also check inline markdown links outside <completed_state>
-  const contentWithoutCompleted = content.replace(
-    /<completed_state\b[^>]*>[\s\S]*?<\/completed_state>/gi,
-    '',
-  );
   const mdLinkRe = /\[[^\]]+\]\(([^)]+)\)/g;
   let lm: RegExpExecArray | null = mdLinkRe.exec(contentWithoutCompleted);
   while (lm) {

@@ -476,6 +476,7 @@ ${c.bold('Options:')}
           return;
         }
         printBox('Handoff Cold-Archive Dry Run', [
+          `Repo:      ${preview.repoName} (base: ${preview.baseBranch})`,
           `Before:    ${preview.beforeBytes} bytes (~${preview.beforeTokensApprox} tokens)`,
           `After:     ${preview.afterBytes} bytes (~${preview.afterTokensApprox} tokens)`,
           `Saved:     ${preview.savedBytes} bytes (${preview.savedPercent}%, ~${preview.savedTokensApprox} tokens)`,

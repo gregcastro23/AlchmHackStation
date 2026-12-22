@@ -792,6 +792,7 @@ await test('handoff compiled inside linked worktree stays portable after deletio
     });
 
     const wtDir = created.worktreePath;
+    await git(wtDir, ['checkout', '-B', 'crucible/test-rollout']);
     const { artifact, live } = await captureBaseline(wtDir, { skipToolchain: true, force: true });
     assert.equal(artifact.repoName, 'PortableRepo');
     assert.equal(live.intake.isLinkedWorktree, true);
@@ -801,7 +802,7 @@ await test('handoff compiled inside linked worktree stays portable after deletio
       legacyHandoff,
       [
         '<session_handoff version="3.0.0" date="2026-12-22">',
-        `  <metadata><repository>${wtDir}</repository><base_branch commit="${live.intake.headSha}">crucible/crucible-v1-rollout</base_branch></metadata>`,
+        `  <metadata><repository>${wtDir}</repository><base_branch commit="${live.intake.headSha}">crucible/test-rollout</base_branch></metadata>`,
         `  <boot_sequence mandatory="true"><step order="1">Symlink ${primaryDir}/node_modules node_modules and read ${wtDir}/package.json</step></boot_sequence>`,
         '  <hard_invariants><invariant id="domain" mandatory="true">ok</invariant></hard_invariants>',
         '  <completed_state do_not_reaudit="true">',
@@ -822,6 +823,7 @@ await test('handoff compiled inside linked worktree stays portable after deletio
       existingHandoffPath: legacyHandoff,
     });
     assert.ok(compiled.includes('<repository>PortableRepo</repository>'));
+    assert.ok(!compiled.includes('>crucible/test-rollout</base_branch>'));
     assert.ok(!compiled.includes('/Users/'));
     assert.ok(!compiled.includes('/home/'));
     assert.ok(!compiled.includes('crucible-v1-rollout'));
@@ -831,14 +833,14 @@ await test('handoff compiled inside linked worktree stays portable after deletio
     await fs.writeFile(legacyHandoff, compiled, 'utf8');
     await git(wtDir, ['add', '.alchm/baselines/crucible-baseline.json', 'NEXT_SESSION_PROMPT.md']);
     await git(wtDir, ['commit', '-m', 'portable baseline and handoff']);
-    await git(primaryDir, ['merge', '--ff-only', created.branchName]);
+    await git(primaryDir, ['merge', '--ff-only', 'crucible/test-rollout']);
 
     // Delete the linked worktree completely
     await teardownIsolatedWorktree({
       repoPath: primaryDir,
       worktreePath: wtDir,
       deleteBranch: true,
-      branchName: created.branchName,
+      branchName: 'crucible/test-rollout',
     });
 
     // Verify in primary repo after worktree deletion -> 0 STALE_PATH
@@ -901,12 +903,14 @@ await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and 
       'import { idx } from "@/dir";\nimport { usedAction } from "@/actions/usedAction";\nexport default () => idx + usedAction();\n',
       'utf8',
     );
+    await fs.writeFile(path.join(dir, 'src', 'proxy.ts'), 'export function proxy() { return null; }\n', 'utf8');
     await fs.writeFile(path.join(dir, 'sandbox', 'ignored.ts'), 'export const x = 1;\n', 'utf8');
 
     const deadRes = await scanDeadModules(dir);
     assert.ok(!deadRes.deadModules.includes('src/dir/index.ts'), 'directory index import via @/ must resolve');
     assert.ok(!deadRes.deadModules.includes('src/actions/usedAction.ts'), 'imported use server action must be alive');
     assert.ok(!deadRes.deadModules.includes('src/pages/about.tsx'), 'Next.js pages route must be a root');
+    assert.ok(!deadRes.deadModules.includes('src/proxy.ts'), 'Next.js 16 proxy.ts must be a root');
     assert.ok(deadRes.deadModules.includes('src/actions/orphanAction.ts'), 'unreferenced use server action must stay dead');
 
     // Wire boundary split: JSON.parse(await res.text()) as T => bare_response_json_cast (wireJson)
@@ -932,7 +936,7 @@ await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and 
     assert.equal(guardRes.passed, false);
     assert.ok(guardRes.violations.some((v) => v.kind === 'json_parse_cast'));
 
-    // Migration floor + allowlist + frozen pre-floor count
+    // Migration floor + allowlist WITHOUT frozenPreFloorCount still catches untracked <105 file
     await fs.mkdir(path.join(dir, '.alchm'), { recursive: true });
     await fs.writeFile(
       path.join(dir, '.alchm', 'config.json'),
@@ -940,18 +944,20 @@ await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and 
         schemaVersion: 1,
         migrationUniquePrefixFloor: 105,
         migrationLegacyAllowlist: ['19-a.sql', '19-b.sql'],
-        migrationFrozenPreFloorCount: 2,
       }),
       'utf8',
     );
     await fs.writeFile(path.join(dir, 'database', 'init', '19-a.sql'), '-- a\n', 'utf8');
     await fs.writeFile(path.join(dir, 'database', 'init', '19-b.sql'), '-- b\n', 'utf8');
     await fs.writeFile(path.join(dir, 'database', 'init', '105-x.sql'), '-- x\n', 'utf8');
+    await git(dir, ['add', 'database/init/19-a.sql', 'database/init/19-b.sql', 'database/init/105-x.sql']);
+    await git(dir, ['commit', '-m', 'add baseline migrations']);
+
     const intakeBase = await inspectCodebase(dir);
     const okMig = await scanToolchain(dir, intakeBase, { skipToolchain: true });
     assert.equal(okMig.migrations.duplicatePrefixes.length, 0);
 
-    // Adding new file below floor (<105) MUST fail even without colliding
+    // Adding new untracked file below floor (<105) MUST fail even without colliding or frozenPreFloorCount
     await fs.writeFile(path.join(dir, 'database', 'init', '042-hotfix.sql'), '-- sneaky\n', 'utf8');
     const badPreFloor = await scanToolchain(dir, intakeBase, { skipToolchain: true });
     assert.ok(badPreFloor.migrations.duplicatePrefixes.length > 0);
@@ -961,6 +967,42 @@ await test('v1.1.1 calibrates deadModules, wireJson/jsonParse bypass guard, and 
     await fs.writeFile(path.join(dir, 'database', 'init', '105-y.sql'), '-- dup\n', 'utf8');
     const badDup = await scanToolchain(dir, intakeBase, { skipToolchain: true });
     assert.ok(badDup.migrations.duplicatePrefixes.some((d) => d.prefix === '105'));
+
+    // writeVerifyReceipt MUST NOT downgrade tier: 'full' to tier: 'check' on same treeHash
+    const st = await computeWorkspaceTreeState(dir, 'sealX');
+    await writeVerifyReceipt(dir, {
+      schemaVersion: 1,
+      treeKind: st.treeKind,
+      tier: 'full',
+      treeHash: st.treeHash,
+      headSha: st.headSha,
+      baselineSeal: st.baselineSeal,
+      passed: true,
+      healthOverall: 95,
+      eslintWarnings: 0,
+      baselineWarnings: 0,
+      diffViolations: 0,
+      verifiedAt: new Date().toISOString(),
+    });
+    await writeVerifyReceipt(dir, {
+      schemaVersion: 1,
+      treeKind: st.treeKind,
+      tier: 'check',
+      treeHash: st.treeHash,
+      headSha: st.headSha,
+      baselineSeal: st.baselineSeal,
+      passed: true,
+      healthOverall: 95,
+      eslintWarnings: 0,
+      baselineWarnings: 0,
+      diffViolations: 0,
+      verifiedAt: new Date().toISOString(),
+    });
+    const preservedFull = await readMatchingReceipt(dir, st, {
+      requireCleanHead: false,
+      requireFullTier: true,
+    });
+    assert.ok(preservedFull !== null && preservedFull.tier === 'full');
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
   }

@@ -224,8 +224,28 @@ export async function writeVerifyReceipt(
     ...(store.dirtyWorktree ? { dirtyWorktree: store.dirtyWorktree } : {}),
   };
   if (record.treeKind === 'clean_head') {
+    const existing = updated.cleanHead;
+    if (
+      existing &&
+      existing.tier === 'full' &&
+      record.tier === 'check' &&
+      existing.treeHash === record.treeHash &&
+      existing.baselineSeal === record.baselineSeal
+    ) {
+      return path.join(path.resolve(repoPath), RECEIPT_REL_PATH);
+    }
     updated.cleanHead = record;
   } else {
+    const existing = updated.dirtyWorktree;
+    if (
+      existing &&
+      existing.tier === 'full' &&
+      record.tier === 'check' &&
+      existing.treeHash === record.treeHash &&
+      existing.baselineSeal === record.baselineSeal
+    ) {
+      return path.join(path.resolve(repoPath), RECEIPT_REL_PATH);
+    }
     updated.dirtyWorktree = record;
   }
 

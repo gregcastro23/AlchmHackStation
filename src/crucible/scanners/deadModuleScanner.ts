@@ -334,8 +334,8 @@ function isStaticEntrySeed(relPath: string): boolean {
   if (/^src\/(?:main|index|polyfill-entry|[^/]+-main)\.[cm]?[jt]sx?$/i.test(norm)) {
     return true;
   }
-  // Next.js root conventions: middleware, instrumentation, pages router
-  if (/^(?:src\/)?(?:middleware|instrumentation)\.[cm]?[jt]sx?$/i.test(norm)) return true;
+  // Next.js root conventions: middleware, proxy (Next 16), instrumentation, pages router
+  if (/^(?:src\/)?(?:middleware|proxy|instrumentation)\.[cm]?[jt]sx?$/i.test(norm)) return true;
   if (/^(?:src\/)?pages\/.*\.[cm]?[jt]sx?$/i.test(norm)) return true;
   // Next.js App Router conventions (DO NOT blindly seed "use server" action files!)
   if (

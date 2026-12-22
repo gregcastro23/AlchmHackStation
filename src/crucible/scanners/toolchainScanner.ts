@@ -89,12 +89,41 @@ async function scanMigrations(
     }
   }
 
-  if (floor !== null && frozenCount !== null && preFloorFiles.length > frozenCount) {
-    const unexpected = preFloorFiles.filter((f) => !allowSet.has(f));
-    duplicatePrefixes.push({
-      prefix: `<${floor}`,
-      files: (unexpected.length > 0 ? unexpected : preFloorFiles).slice(0, 5),
-    });
+  if (floor !== null) {
+    const unexpectedFromFrozen =
+      frozenCount !== null && preFloorFiles.length > frozenCount
+        ? preFloorFiles.filter((f) => !allowSet.has(f))
+        : [];
+    const newlyAddedPreFloor: string[] = [];
+    const gitStatus = await runSubprocess(
+      'git',
+      ['--no-optional-locks', 'status', '--porcelain=v1', '-uall', '--', migrationDir],
+      { cwd: repoPath, timeoutMs: 4000 },
+    );
+    if (gitStatus.exitCode === 0) {
+      for (const rawLine of gitStatus.stdout.split('\n')) {
+        if (rawLine.length < 4) continue;
+        const code = rawLine.slice(0, 2);
+        if (code !== '??' && !code.startsWith('A')) continue;
+        const rel = rawLine.slice(3).trim().replace(/^"|"$/g, '');
+        const fileName = path.basename(rel);
+        if (!fileName.endsWith('.sql') || /\s\d+\.sql$/.test(fileName)) continue;
+        const m = /^(\d+)[-_]/.exec(fileName);
+        if (!m) continue;
+        const num = Number.parseInt(m[1], 10);
+        if (num < floor && !allowSet.has(fileName)) {
+          newlyAddedPreFloor.push(fileName);
+        }
+      }
+    }
+
+    const flagged = [...new Set([...unexpectedFromFrozen, ...newlyAddedPreFloor])];
+    if (flagged.length > 0 || (frozenCount !== null && preFloorFiles.length > frozenCount)) {
+      duplicatePrefixes.push({
+        prefix: `<${floor}`,
+        files: (flagged.length > 0 ? flagged : preFloorFiles).slice(0, 5),
+      });
+    }
   }
 
   duplicatePrefixes.sort((a, b) => a.prefix.localeCompare(b.prefix));

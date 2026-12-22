@@ -1,8 +1,8 @@
-<session_handoff version="2.3.0" date="2026-12-22" engine="alchm-crucible">
+<session_handoff version="2.4.0" date="2026-12-22" engine="alchm-crucible">
 
   <metadata>
     <repository>AlchmHackStation</repository>
-    <base_branch commit="7b00e2fbf77f976366a9587de5e67a3a4580cc6c">main</base_branch>
+    <base_branch commit="6c4b9582d1173af0d3816ed1925d844f804c0802">main</base_branch>
     <baseline_seal sha256="8cb39f844af6d3c19d580497ccde3b10241d9e74c953af3ffb955bd9793f6651" health="66" />
     <hardware_profile>Apple Silicon / 16 GB Unified Memory</hardware_profile>
     <runtime_policy>Bun-strict (bun run ..., bunx ..., bun --bun run dev). Never invoke npm or npx. Ports monitored: 3000 5173 5175 8080 8899.</runtime_policy>

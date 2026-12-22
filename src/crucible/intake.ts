@@ -109,7 +109,24 @@ function parseWorktreeList(porcelain: string): WorktreeEntry[] {
 }
 
 async function resolveDefaultBaseRef(gitRoot: string): Promise<string> {
-  const candidates = ['origin/master', 'origin/main', 'master', 'main', 'HEAD'];
+  // Prefer remote default branch symlink (refs/remotes/origin/HEAD) first
+  const symRes = await runSubprocess(
+    'git',
+    ['symbolic-ref', '--quiet', '--short', 'refs/remotes/origin/HEAD'],
+    { cwd: gitRoot, timeoutMs: 3000 },
+  );
+  if (symRes.exitCode === 0) {
+    const symRef = symRes.stdout.trim();
+    if (symRef) {
+      const checkRes = await runSubprocess('git', ['rev-parse', '--verify', '--quiet', symRef], {
+        cwd: gitRoot,
+        timeoutMs: 3000,
+      });
+      if (checkRes.exitCode === 0) return symRef;
+    }
+  }
+
+  const candidates = ['origin/main', 'origin/master', 'main', 'master', 'HEAD'];
   for (const ref of candidates) {
     const res = await runSubprocess('git', ['rev-parse', '--verify', '--quiet', ref], {
       cwd: gitRoot,
@@ -118,6 +135,102 @@ async function resolveDefaultBaseRef(gitRoot: string): Promise<string> {
     if (res.exitCode === 0) return ref;
   }
   return 'HEAD';
+}
+
+export interface RepoIdentity {
+  repoPath: string;
+  gitRoot: string | null;
+  primaryRepoRoot: string | null;
+  repoName: string;
+  branch: string;
+  defaultBaseRef: string;
+  canonicalBaseBranch: string;
+  headSha: string;
+  isLinkedWorktree: boolean;
+}
+
+export async function resolveRepoIdentity(rawRepoPath: string): Promise<RepoIdentity> {
+  const repoPath = path.resolve(rawRepoPath);
+  const gitRootRes = await runSubprocess('git', ['rev-parse', '--show-toplevel'], {
+    cwd: repoPath,
+    timeoutMs: 4000,
+  });
+  const gitRoot = gitRootRes.exitCode === 0 ? path.resolve(gitRootRes.stdout.trim()) : null;
+
+  if (!gitRoot) {
+    return {
+      repoPath,
+      gitRoot: null,
+      primaryRepoRoot: null,
+      repoName: path.basename(repoPath),
+      branch: 'no-git',
+      defaultBaseRef: 'HEAD',
+      canonicalBaseBranch: 'no-git',
+      headSha: '0000000000000000000000000000000000000000',
+      isLinkedWorktree: false,
+    };
+  }
+
+  const [branchRes, headRes, baseRef, remoteUrlRes, absCommonRes] = await Promise.all([
+    runSubprocess('git', ['branch', '--show-current'], { cwd: gitRoot, timeoutMs: 3000 }),
+    runSubprocess('git', ['rev-parse', 'HEAD'], { cwd: gitRoot, timeoutMs: 3000 }),
+    resolveDefaultBaseRef(gitRoot),
+    runSubprocess('git', ['config', '--get', 'remote.origin.url'], { cwd: gitRoot, timeoutMs: 3000 }),
+    runSubprocess('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
+      cwd: gitRoot,
+      timeoutMs: 3000,
+    }),
+  ]);
+
+  let rawCommonDir = absCommonRes.exitCode === 0 ? absCommonRes.stdout.trim() : '';
+  if (!rawCommonDir) {
+    const fallbackRes = await runSubprocess('git', ['rev-parse', '--git-common-dir'], {
+      cwd: gitRoot,
+      timeoutMs: 3000,
+    });
+    if (fallbackRes.exitCode === 0) rawCommonDir = fallbackRes.stdout.trim();
+  }
+
+  let primaryRepoRoot: string | null = gitRoot;
+  let fallbackCommonRepoName: string | null = null;
+  let isLinkedWorktree = false;
+
+  if (rawCommonDir) {
+    const absCommon = path.resolve(gitRoot, rawCommonDir);
+    const realCommon = await fs.realpath(absCommon).catch(() => absCommon);
+    const realGitRoot = await fs.realpath(gitRoot).catch(() => gitRoot);
+    if (path.basename(realCommon) === '.git') {
+      primaryRepoRoot = path.dirname(realCommon);
+      fallbackCommonRepoName = path.basename(primaryRepoRoot);
+    } else {
+      primaryRepoRoot = gitRoot;
+      fallbackCommonRepoName = path.basename(realCommon).replace(/\.git$/i, '');
+    }
+    isLinkedWorktree = primaryRepoRoot !== null && realGitRoot !== primaryRepoRoot;
+  }
+
+  const branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() || 'HEAD' : 'detached';
+  const headSha =
+    headRes.exitCode === 0
+      ? headRes.stdout.trim()
+      : '0000000000000000000000000000000000000000';
+  const canonicalBaseBranch =
+    baseRef !== 'HEAD' ? baseRef.replace(/^origin\//, '') : branch;
+  const remoteSlug =
+    remoteUrlRes.exitCode === 0 ? extractRemoteRepoSlug(remoteUrlRes.stdout) : null;
+  const repoName = remoteSlug ?? fallbackCommonRepoName ?? path.basename(repoPath);
+
+  return {
+    repoPath,
+    gitRoot,
+    primaryRepoRoot,
+    repoName,
+    branch,
+    defaultBaseRef: baseRef,
+    canonicalBaseBranch,
+    headSha,
+    isLinkedWorktree,
+  };
 }
 
 async function detectGhostCandidates(
@@ -358,65 +471,38 @@ export async function inspectCodebase(
   options: IntakeOptions = {},
 ): Promise<IntakeSnapshot> {
   const repoPath = path.resolve(rawRepoPath);
-  let repoName = path.basename(repoPath);
   const onDesktop = isInsideDesktop(repoPath);
 
-  const [datalessSet, ports, gitRootRes] = await Promise.all([
+  const [datalessSet, ports, identity] = await Promise.all([
     detectDatalessFiles(repoPath),
     Promise.all((options.ports ?? DEFAULT_PROBE_PORTS).map((p) => probePort(p, Boolean(options.cleanPorts)))),
-    runSubprocess('git', ['rev-parse', '--show-toplevel'], { cwd: repoPath, timeoutMs: 4000 }),
+    resolveRepoIdentity(repoPath),
   ]);
 
-  const gitRoot = gitRootRes.exitCode === 0 ? path.resolve(gitRootRes.stdout.trim()) : null;
+  const {
+    gitRoot,
+    primaryRepoRoot,
+    repoName,
+    branch,
+    canonicalBaseBranch,
+    defaultBaseRef,
+    headSha,
+    isLinkedWorktree,
+  } = identity;
   const stack = await discoverStack(repoPath, datalessSet);
 
-  let branch = 'no-git';
-  let canonicalBaseBranch = 'no-git';
-  let headSha = '0000000000000000000000000000000000000000';
-  let defaultBaseRef = 'HEAD';
-  let primaryRepoRoot: string | null = gitRoot;
-  let isLinkedWorktree = false;
   let worktrees: WorktreeEntry[] = [];
   const dirtyTrackedFiles: string[] = [];
   const allUntracked: string[] = [];
 
   if (gitRoot) {
-    const [branchRes, headRes, wtRes, statusRes, baseRef, remoteUrlRes, commonDirRes] = await Promise.all([
-      runSubprocess('git', ['branch', '--show-current'], { cwd: gitRoot, timeoutMs: 3000 }),
-      runSubprocess('git', ['rev-parse', 'HEAD'], { cwd: gitRoot, timeoutMs: 3000 }),
+    const [wtRes, statusRes] = await Promise.all([
       runSubprocess('git', ['worktree', 'list', '--porcelain'], { cwd: gitRoot, timeoutMs: 4000 }),
       runSubprocess('git', ['--no-optional-locks', 'status', '--porcelain=v1', '-uall'], {
         cwd: gitRoot,
         timeoutMs: 8000,
       }),
-      resolveDefaultBaseRef(gitRoot),
-      runSubprocess('git', ['config', '--get', 'remote.origin.url'], { cwd: gitRoot, timeoutMs: 3000 }),
-      runSubprocess('git', ['rev-parse', '--git-common-dir'], { cwd: gitRoot, timeoutMs: 3000 }),
     ]);
-
-    branch = branchRes.exitCode === 0 ? branchRes.stdout.trim() || 'HEAD' : 'detached';
-    headSha = headRes.exitCode === 0 ? headRes.stdout.trim() : headSha;
-    defaultBaseRef = baseRef;
-    canonicalBaseBranch = defaultBaseRef !== 'HEAD' ? defaultBaseRef.replace(/^origin\//, '') : branch;
-
-    let fallbackCommonRepoName: string | null = null;
-    if (commonDirRes.exitCode === 0 && commonDirRes.stdout.trim()) {
-      const absCommon = path.resolve(gitRoot, commonDirRes.stdout.trim());
-      const realCommon = await fs.realpath(absCommon).catch(() => absCommon);
-      const realGitRoot = await fs.realpath(gitRoot).catch(() => gitRoot);
-      if (path.basename(realCommon) === '.git') {
-        primaryRepoRoot = path.dirname(realCommon);
-        fallbackCommonRepoName = path.basename(primaryRepoRoot);
-      } else {
-        primaryRepoRoot = gitRoot;
-        fallbackCommonRepoName = path.basename(realCommon).replace(/\.git$/i, '');
-      }
-      isLinkedWorktree = primaryRepoRoot !== null && realGitRoot !== primaryRepoRoot;
-    }
-
-    const remoteSlug =
-      remoteUrlRes.exitCode === 0 ? extractRemoteRepoSlug(remoteUrlRes.stdout) : null;
-    repoName = remoteSlug ?? fallbackCommonRepoName ?? path.basename(repoPath);
 
     if (wtRes.exitCode === 0) {
       worktrees = parseWorktreeList(wtRes.stdout);
