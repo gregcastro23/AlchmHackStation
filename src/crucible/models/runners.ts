@@ -167,7 +167,7 @@ function normalizeVerdict(raw: string | null): ReviewVerdict {
 
 export function classifyRunnerError(msg: string): 'auth' | 'execution' {
   if (
-    /\b(?:http\s*(?:401|403)|status\s*(?:401|403)|401|403|unauthorized|unauthenticated|invalid[_\s-]*api[_\s-]*key|api[_\s-]*key.*not set|not logged in|please log\s*in|authentication|credentials|oauth)\b/i.test(
+    /\b(?:http\s*(?:401|403)|status\s*(?:401|403)|401|403|unauthorized|unauthenticated|invalid[_\s-]*api[_\s-]*key|api[_\s-]*key.*not set|not logged in|please log\s*in|authentication|credentials|oauth|ProjectIdError|_doSetupUser|GOOGLE_CLOUD_PROJECT)\b/i.test(
       msg,
     )
   ) {

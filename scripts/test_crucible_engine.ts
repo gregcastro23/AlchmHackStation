@@ -1553,6 +1553,10 @@ await test('crosscheck validates API keys, unwraps JSON envelopes, and classifie
   assert.equal(hasPlausibleApiKey('your_anthropic_api_key_here'), false);
   assert.equal(hasPlausibleApiKey('sk-ant-test-valid-1234567890'), true);
   assert.equal(classifyRunnerError('Anthropic HTTP 401'), 'auth');
+  assert.equal(
+    classifyRunnerError('gemini CLI exit 1: ProjectIdError | at _doSetupUser'),
+    'auth',
+  );
   assert.equal(classifyRunnerError('CLI exited unexpectedly with SIGTERM'), 'execution');
 
   const envelope = JSON.stringify({
