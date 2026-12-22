@@ -27,6 +27,18 @@ import { runCrucibleCheck } from '../../crucible/check';
 import { runCrucibleSeal } from '../../crucible/seal';
 import { compileTaskBrief } from '../../crucible/brief';
 import {
+  renderColdStartDiagnostic,
+  runColdStartDiagnostic,
+} from '../../crucible/diagnose';
+import {
+  clearCloudCredentials,
+  openInHackStation,
+  readCloudCredentials,
+  readLocalSavingsSummary,
+  startAndPollDeviceLogin,
+  syncMetadataSnapshot,
+} from '../../crucible/cloud';
+import {
   prepareIsolatedWorktree,
   teardownIsolatedWorktree,
 } from '../../crucible/worktree';
@@ -50,7 +62,7 @@ function hasFlag(args: readonly string[], flag: string, shortFlag?: string): boo
 }
 
 export async function runCrucibleCommand(rawArgs: string[]): Promise<void> {
-  const sub = (rawArgs[0] && !rawArgs[0].startsWith('-') ? rawArgs[0] : 'verify').toLowerCase();
+  const sub = (rawArgs[0] && !rawArgs[0].startsWith('-') ? rawArgs[0] : 'scan').toLowerCase();
   const args = rawArgs[0] && !rawArgs[0].startsWith('-') ? rawArgs.slice(1) : rawArgs;
 
   const isJson = hasFlag(args, '--json', '-j');
@@ -70,6 +82,7 @@ export async function runCrucibleCommand(rawArgs: string[]): Promise<void> {
 
 ${c.bold('Usage:')} alchm crucible <subcommand> [options]
 
+  ${c.emerald('scan')}          Read-only 60s diagnostic + ranked [+N pts] fixes (default when bare)
   ${c.emerald('init')}          Initialize sealed baseline & compile XML NEXT_SESSION_PROMPT.md
   ${c.emerald('check')}         Fast change-aware inner loop (diff, wire, lint, inc-tsc, smart dead-module)
   ${c.emerald('seal')}          Atomic outer loop (clean verify + ratchet + handoff + receipt)
@@ -77,10 +90,13 @@ ${c.bold('Usage:')} alchm crucible <subcommand> [options]
   ${c.azure('verify')}        Verify SHA-256 seal, witnesses, diff-guard, ratchet, and handoff drift
   ${c.gold('ratchet')}       Lock monotonic debt improvements into .alchm/baselines/crucible-baseline.json
   ${c.violet('handoff')}       [compile|verify] Compile or drift-check XML NEXT_SESSION_PROMPT.md
-  ${c.azure('brief')}         [--task <ID>] Compact <1,200-token session brief with symbol hotspots
+  ${c.azure('brief')}         [--task <ID> | --fix boundaries|dead|types|hygiene] Compact <1,200-token brief
   ${c.emerald('worktree')}      [create|remove|list] Manage isolated ~/alchm-work/ git worktrees
   ${c.azure('hooks')}         [install|status|print] Install pre-push hook with $HOME/.bun/bin PATH
   ${c.amber('crosscheck')}    [--mode review|plan] [--models a,b] [--apply-ratchet] Blind adversarial review
+  ${c.brightCyan('login')}         Optional device-code login to AlchmHackStation Deck (metadata-only sync)
+  ${c.dim('logout|whoami')} Manage optional local CLI credentials (~/.config/alchm/credentials.json)
+  ${c.brightCyan('open|sync')}     Sync metadata snapshot & open repo in AlchmHackStation Deck
   ${c.dim('models')}        List discovered local CLIs and server-side HTTP model runners
 
 ${c.bold('Options:')}
@@ -97,6 +113,112 @@ ${c.bold('Options:')}
   --allow-self-review    Permit single-model offline verification in crosscheck
   --apply-ratchet        Auto-ratchet & recompile handoff on APPROVE_AND_RATCHET
 `);
+    return;
+  }
+
+  if (sub === 'scan' || sub === 'diagnose') {
+    const ciMode = hasFlag(args, '--ci');
+    const wantSync = hasFlag(args, '--sync');
+    const report = await runColdStartDiagnostic(repoPath, { skipToolchain });
+    if (wantSync) {
+      await syncMetadataSnapshot(repoPath).catch(() => undefined);
+    }
+    if (isJson) {
+      console.log(JSON.stringify(report, null, 2));
+    } else if (isAgent) {
+      console.log(
+        `SCAN health=${report.health.overall} files=${report.totalFiles} blockers=${report.blockingCount} deps=${report.dependenciesInstalled ? 'ok' : 'missing'} ${report.durationMs}ms`,
+      );
+    } else {
+      console.log(renderColdStartDiagnostic(report));
+    }
+    if (ciMode && report.blockingCount > 0) process.exit(1);
+    return;
+  }
+
+  if (sub === 'login') {
+    const hubUrl = getFlagValue(args, '--hub');
+    const noBrowser = hasFlag(args, '--no-browser');
+    const timeoutRaw = getFlagValue(args, '--timeout');
+    const timeoutMs = timeoutRaw ? Number.parseInt(timeoutRaw, 10) : undefined;
+    const res = await startAndPollDeviceLogin({
+      hubUrl,
+      noBrowser,
+      timeoutMs: Number.isFinite(timeoutMs) ? timeoutMs : undefined,
+      onPrompt: ({ userCode, verificationUrl }) => {
+        if (!isJson) {
+          console.log(c.bold('\nAlchm Crucible Device Login (Optional)'));
+          console.log(`  Code: ${c.emerald(userCode)}`);
+          console.log(`  Open: ${c.brightCyan(verificationUrl)}`);
+          console.log(c.dim('  Waiting for approval in AlchmHackStation Deck (metadata-only sync)...\n'));
+        }
+      },
+    });
+    if (isJson) {
+      console.log(JSON.stringify(res.ok ? { ok: true, hubUrl: res.credentials.hubUrl, operatorLabel: res.credentials.operatorLabel, credentialsPath: res.credentialsPath } : res, null, 2));
+      process.exit(res.ok ? 0 : 1);
+    }
+    if (!res.ok) {
+      console.error(c.amber(`LOGIN_DEFERRED: ${res.reason}`));
+      process.exit(1);
+    }
+    console.log(c.green(`✓ Linked as ${res.credentials.operatorLabel} (${res.credentials.hubUrl})`));
+    return;
+  }
+
+  if (sub === 'logout') {
+    const removed = await clearCloudCredentials();
+    if (isJson) {
+      console.log(JSON.stringify({ ok: true, removed }, null, 2));
+      return;
+    }
+    console.log(removed ? 'Logged out (removed local credentials).' : 'No local credentials found.');
+    return;
+  }
+
+  if (sub === 'whoami') {
+    const [creds, savings] = await Promise.all([readCloudCredentials(), readLocalSavingsSummary()]);
+    if (isJson) {
+      console.log(
+        JSON.stringify(
+          {
+            authenticated: Boolean(creds),
+            hubUrl: creds?.hubUrl ?? null,
+            operatorLabel: creds?.operatorLabel ?? null,
+            linkedAt: creds?.linkedAt ?? null,
+            savings,
+          },
+          null,
+          2,
+        ),
+      );
+      return;
+    }
+    if (!creds) {
+      console.log(`Offline / unlinked (all local commands active). Savings: ~${Math.round(savings.estimatedTokensSaved / 1000)}k tokens across ${savings.receiptHits} receipt hits.`);
+      return;
+    }
+    console.log(`Linked: ${creds.operatorLabel} @ ${creds.hubUrl} (since ${creds.linkedAt})`);
+    return;
+  }
+
+  if (sub === 'sync') {
+    const res = await syncMetadataSnapshot(repoPath);
+    if (isJson) {
+      console.log(JSON.stringify(res, null, 2));
+      process.exit(res.synced ? 0 : 1);
+    }
+    console.log(res.synced ? `SYNCED metadata snapshot to ${res.hubUrl}` : `SYNC_SKIPPED (${res.reason})`);
+    return;
+  }
+
+  if (sub === 'open') {
+    const res = await openInHackStation(repoPath, { noBrowser: hasFlag(args, '--no-browser') });
+    if (isJson) {
+      console.log(JSON.stringify(res, null, 2));
+      return;
+    }
+    console.log(`OPEN ${res.url} (sync=${res.synced ? 'ok' : res.syncReason})`);
     return;
   }
 
@@ -222,6 +344,12 @@ ${c.bold('Options:')}
 
   if (sub === 'check') {
     const report = await runCrucibleCheck(repoPath, { baseRef, noCache });
+    if (report.passed && !hasFlag(args, '--no-sync')) {
+      const wantSync = hasFlag(args, '--sync');
+      if (wantSync || (await readCloudCredentials()) !== null) {
+        await syncMetadataSnapshot(repoPath, { timeoutMs: 1500 }).catch(() => undefined);
+      }
+    }
     if (isJson) {
       console.log(JSON.stringify(report, null, 2));
       process.exit(report.passed ? 0 : 1);
@@ -281,6 +409,12 @@ ${c.bold('Options:')}
       init: hasFlag(args, '--init') || force,
       compileHandoff: hasFlag(args, '--compile-handoff'),
     });
+    if (report.passed && !hasFlag(args, '--no-sync')) {
+      const wantSync = hasFlag(args, '--sync');
+      if (wantSync || (await readCloudCredentials()) !== null) {
+        await syncMetadataSnapshot(repoPath, { timeoutMs: 1500 }).catch(() => undefined);
+      }
+    }
     if (isJson) {
       console.log(JSON.stringify(report, null, 2));
       process.exit(report.passed ? 0 : 1);
@@ -344,6 +478,12 @@ ${c.bold('Options:')}
       useCache: !noCache,
       prePush,
     });
+    if (report.passed && !hasFlag(args, '--no-sync')) {
+      const wantSync = hasFlag(args, '--sync');
+      if (wantSync || (await readCloudCredentials()) !== null) {
+        await syncMetadataSnapshot(repoPath, { timeoutMs: 1500 }).catch(() => undefined);
+      }
+    }
     if (isJson) {
       console.log(JSON.stringify(report, null, 2));
       process.exit(report.passed ? 0 : 1);
@@ -523,10 +663,16 @@ ${c.bold('Options:')}
 
   if (sub === 'brief') {
     const taskId = getFlagValue(args, '--task');
+    const fixRaw = getFlagValue(args, '--fix')?.toLowerCase();
+    const fixTopic: 'boundaries' | 'dead' | 'types' | 'hygiene' | undefined =
+      fixRaw === 'boundaries' || fixRaw === 'dead' || fixRaw === 'types' || fixRaw === 'hygiene'
+        ? fixRaw
+        : undefined;
     const maxTokensRaw = getFlagValue(args, '--max-tokens');
     const maxTokens = maxTokensRaw ? Number.parseInt(maxTokensRaw, 10) : undefined;
     const result = await compileTaskBrief(repoPath, {
       taskId,
+      fixTopic,
       maxTokens: Number.isFinite(maxTokens) ? maxTokens : undefined,
     });
     if (isJson) {

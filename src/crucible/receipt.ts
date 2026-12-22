@@ -6,6 +6,7 @@ import type {
   VerifyReceiptStore,
   WorkspaceTreeState,
 } from './types';
+import { resolveRepoCacheDir } from './cachePaths';
 import {
   canonicalizeJson,
   computeSha256Hex,
@@ -172,7 +173,8 @@ function parseReceiptRecord(raw: unknown): VerifyReceiptRecord | null {
 }
 
 async function readReceiptStore(repoPath: string): Promise<VerifyReceiptStore> {
-  const filePath = path.join(path.resolve(repoPath), RECEIPT_REL_PATH);
+  const cacheDir = await resolveRepoCacheDir(repoPath);
+  const filePath = path.join(cacheDir, 'verify-receipt.json');
   if (!(await pathExists(filePath))) return { schemaVersion: 1 };
   try {
     const parsed = parseJsonUnknown(await fs.readFile(filePath, 'utf8'));
@@ -223,6 +225,8 @@ export async function writeVerifyReceipt(
     ...(store.cleanHead ? { cleanHead: store.cleanHead } : {}),
     ...(store.dirtyWorktree ? { dirtyWorktree: store.dirtyWorktree } : {}),
   };
+  const cacheDir = await resolveRepoCacheDir(repoPath);
+  const filePath = path.join(cacheDir, 'verify-receipt.json');
   if (record.treeKind === 'clean_head') {
     const existing = updated.cleanHead;
     if (
@@ -232,7 +236,7 @@ export async function writeVerifyReceipt(
       existing.treeHash === record.treeHash &&
       existing.baselineSeal === record.baselineSeal
     ) {
-      return path.join(path.resolve(repoPath), RECEIPT_REL_PATH);
+      return filePath;
     }
     updated.cleanHead = record;
   } else {
@@ -244,12 +248,11 @@ export async function writeVerifyReceipt(
       existing.treeHash === record.treeHash &&
       existing.baselineSeal === record.baselineSeal
     ) {
-      return path.join(path.resolve(repoPath), RECEIPT_REL_PATH);
+      return filePath;
     }
     updated.dirtyWorktree = record;
   }
 
-  const filePath = path.join(path.resolve(repoPath), RECEIPT_REL_PATH);
   await fs.mkdir(path.dirname(filePath), { recursive: true });
   await fs.writeFile(filePath, `${JSON.stringify(updated, null, 2)}\n`, 'utf8');
   return filePath;

@@ -6,13 +6,16 @@ import { pathExists } from './fsWalk';
 import { inspectCodebase } from './intake';
 import { DEFAULT_HANDOFF_FILENAME } from './handoff';
 import { readBaselineArtifact } from './ratchet';
+import { recordLocalSavingsEvent } from './cloud';
 import { scanAssertions } from './scanners/assertionsScanner';
 import { scanWireBoundaries } from './scanners/wireBoundaryScanner';
+import { scanDeadModules } from './scanners/deadModuleScanner';
 
 export const DEFAULT_BRIEF_MAX_TOKENS = 1200;
 
 export interface CompileTaskBriefOptions {
   taskId?: string;
+  fixTopic?: 'boundaries' | 'dead' | 'types' | 'hygiene';
   maxTokens?: number;
 }
 
@@ -175,6 +178,119 @@ export async function compileTaskBrief(
       ? fs.readFile(handoffPath, 'utf8').catch(() => '')
       : Promise.resolve(''),
   ]);
+
+  // Zero-footprint prescription brief mode (--fix boundaries|dead|types|hygiene)
+  if (options.fixTopic) {
+    const topic = options.fixTopic;
+    const resolveRoot = intake.gitRoot ?? repoPath;
+    const occupiedPorts = intake.ports.filter((p) => p.occupied).map((p) => p.port);
+    const snippetBlocks: string[] = [];
+    const hotspotFiles: string[] = [];
+    let specText: string;
+    let acceptCmd: string;
+
+    if (topic === 'boundaries') {
+      const wireScan = await scanWireBoundaries(repoPath);
+      const priority = wireScan.violations.filter((v) => !v.isTest).slice(0, 4);
+      specText = `Fix ${wireScan.unvalidatedRequestBodies.production} unvalidated req.json(), ${wireScan.wireJsonCasts.production} bare res.json() cast(s), and ${wireScan.jsonParseCasts.production} JSON.parse() cast(s) using runtime Zod/type-guard parsers. Never use \`as\` casts at wire boundaries.`;
+      for (const v of priority) {
+        if (hotspotFiles.length >= 4) break;
+        const abs = path.resolve(resolveRoot, v.file);
+        if (!hotspotFiles.includes(v.file)) hotspotFiles.push(v.file);
+        try {
+          const content = await fs.readFile(abs, 'utf8');
+          const extracted = extractSymbolSnippet(v.file, content, v.line, []);
+          const symAttr = extracted.symbol ? ` symbol="${escapeXml(extracted.symbol)}"` : '';
+          snippetBlocks.push(
+            `    <snippet file="${escapeXml(v.file)}" kind="${escapeXml(v.kind)}"${symAttr} lines="L${extracted.startLine}-L${extracted.endLine}">\n${escapeXml(extracted.snippet)}\n    </snippet>`,
+          );
+        } catch {
+          // Skip unreadable file
+        }
+      }
+      acceptCmd = 'alchm check --agent';
+    } else if (topic === 'dead') {
+      const deadScan = await scanDeadModules(repoPath);
+      specText = `Audit ${deadScan.deadCount} module(s) unreachable from routes, tests, HTML entries, or package.json scripts. Remove confirmed dead files or wire missing exports cleanly.`;
+      for (const dm of deadScan.deadModules.slice(0, 4)) {
+        hotspotFiles.push(dm);
+        const abs = path.resolve(resolveRoot, dm);
+        try {
+          const content = await fs.readFile(abs, 'utf8');
+          const preview = content.split('\n').slice(0, 12).join('\n').slice(0, 450);
+          snippetBlocks.push(
+            `    <snippet file="${escapeXml(dm)}" lines="L1-L12">\n${escapeXml(preview)}\n    </snippet>`,
+          );
+        } catch {
+          // Skip unreadable file
+        }
+      }
+      acceptCmd = 'alchm scan --ci';
+    } else if (topic === 'types') {
+      const assertScan = await scanAssertions(repoPath);
+      specText = `Reduce production asAny (${assertScan.asAny.production}), asUnknownAs (${assertScan.asUnknownAs.production}), and nonNullBang (${assertScan.nonNullBang.production}) assertions using explicit runtime narrowing.`;
+      for (const h of assertScan.hotspots.filter((x) => !x.isTest).slice(0, 4)) {
+        hotspotFiles.push(h.file);
+        const abs = path.resolve(resolveRoot, h.file);
+        try {
+          const content = await fs.readFile(abs, 'utf8');
+          const extracted = extractSymbolSnippet(h.file, content, h.sampleLine, []);
+          const symAttr = extracted.symbol ? ` symbol="${escapeXml(extracted.symbol)}"` : '';
+          snippetBlocks.push(
+            `    <snippet file="${escapeXml(h.file)}"${symAttr} lines="L${extracted.startLine}-L${extracted.endLine}">\n${escapeXml(extracted.snippet)}\n    </snippet>`,
+          );
+        } catch {
+          // Skip unreadable file
+        }
+      }
+      acceptCmd = 'alchm check --agent';
+    } else {
+      specText =
+        intake.stack.linterKind === 'none'
+          ? 'No linter is configured. Add Biome, Oxlint, or ESLint config and resolve any untracked source files.'
+          : `Resolve untracked source files (${intake.untrackedSourceFiles.length}) and existing ${intake.stack.linterKind ?? 'linter'} warnings with zero new errors.`;
+      for (const u of intake.untrackedSourceFiles.slice(0, 4)) {
+        hotspotFiles.push(u);
+        snippetBlocks.push(
+          `    <untracked file="${escapeXml(u)}" />`,
+        );
+      }
+      acceptCmd = 'alchm scan';
+    }
+
+    const headerLines = [
+      `<task_brief repo="${escapeXml(intake.repoName)}" branch="${escapeXml(intake.canonicalBaseBranch ?? intake.branch)}" head="${escapeXml(intake.headSha.slice(0, 8))}" fix="${escapeXml(topic)}">`,
+      `  <hygiene dirty="${intake.dirtyTrackedFiles.length}" untracked_src="${intake.untrackedSourceFiles.length}" occupied_ports="${occupiedPorts.join(',') || 'none'}" seal="${baseline ? baseline.sealSha256.slice(0, 12) : 'uninitialized'}" health="${baseline?.health.overall ?? 0}" />`,
+      `  <objective id="FIX-${escapeXml(topic.toUpperCase())}" priority="P0" name="Fix ${escapeXml(topic)} risks">`,
+      `    <spec>${escapeXml(specText)}</spec>`,
+      `    <accept>${escapeXml(acceptCmd)}</accept>`,
+      `  </objective>`,
+    ];
+    const closing = `</task_brief>`;
+    let xml = `${headerLines.join('\n')}\n  <hotspots>\n${snippetBlocks.join('\n')}\n  </hotspots>\n${closing}`;
+    while (xml.length > maxChars && snippetBlocks.length > 0) {
+      snippetBlocks.pop();
+      xml = `${headerLines.join('\n')}\n  <hotspots>\n${snippetBlocks.join('\n')}\n  </hotspots>\n${closing}`;
+    }
+    if (xml.length > maxChars) {
+      xml = `${xml.slice(0, maxChars - closing.length - 12)}\n${closing}`;
+    }
+    const estimatedTokens = Math.ceil(xml.length / 4);
+    await recordLocalSavingsEvent({
+      kind: 'brief',
+      repoName: intake.repoName,
+      tokensSaved: Math.max(0, 4500 - estimatedTokens),
+      timeSavedMs: 1200,
+    });
+    return {
+      taskId: `FIX-${topic.toUpperCase()}`,
+      objectiveName: `Fix ${topic} risks`,
+      estimatedTokens,
+      maxTokens,
+      hotspotFiles,
+      xml,
+    };
+  }
 
   const objectives = parseObjectives(handoffRaw);
   const reqId = options.taskId?.trim().toLowerCase();

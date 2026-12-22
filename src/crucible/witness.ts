@@ -1,7 +1,9 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type { WitnessCheckDetail, WitnessSuiteResult } from './types';
+import { resolveRepoCacheDir } from './cachePaths';
 import {
   computeSha256Hex,
   getBoolean,
@@ -46,11 +48,19 @@ async function hashFileIfExists(absPath: string): Promise<string> {
 
 export async function computeWitnessInputHash(targetRepoPath: string): Promise<string> {
   const parts: string[] = [];
-  const crucibleDir = import.meta.dirname;
+  const currentFile = fileURLToPath(import.meta.url);
+  const crucibleDir = path.dirname(currentFile);
   const crucibleRepoRoot = path.resolve(crucibleDir, '../..');
 
+  let foundSourceFiles = 0;
   for (const rel of CRUCIBLE_WITNESS_FILES) {
-    parts.push(`crucible:${rel}:${await hashFileIfExists(path.join(crucibleDir, rel))}`);
+    const fileHash = await hashFileIfExists(path.join(crucibleDir, rel));
+    if (fileHash !== 'ABSENT') foundSourceFiles += 1;
+    parts.push(`crucible:${rel}:${fileHash}`);
+  }
+  if (foundSourceFiles === 0) {
+    // Running from bundled @alchm/crucible CLI: hash bundle itself so upgrades invalidate cache
+    parts.push(`bundle:${await hashFileIfExists(currentFile)}`);
   }
   for (const rel of ['package.json', 'tsconfig.json']) {
     parts.push(`crucible-cfg:${rel}:${await hashFileIfExists(path.join(crucibleRepoRoot, rel))}`);
@@ -80,7 +90,8 @@ async function readWitnessCache(
   repoPath: string,
   expectedHash: string,
 ): Promise<WitnessSuiteResult | null> {
-  const cachePath = path.join(path.resolve(repoPath), WITNESS_CACHE_REL_PATH);
+  const cacheDir = await resolveRepoCacheDir(repoPath);
+  const cachePath = path.join(cacheDir, 'witness-cache.json');
   if (!(await pathExists(cachePath))) return null;
   try {
     const parsed = parseJsonUnknown(await fs.readFile(cachePath, 'utf8'));
@@ -126,7 +137,8 @@ async function writeWitnessCache(
   inputHash: string,
   result: WitnessSuiteResult,
 ): Promise<void> {
-  const cachePath = path.join(path.resolve(repoPath), WITNESS_CACHE_REL_PATH);
+  const cacheDir = await resolveRepoCacheDir(repoPath);
+  const cachePath = path.join(cacheDir, 'witness-cache.json');
   await fs.mkdir(path.dirname(cachePath), { recursive: true });
   await fs.writeFile(
     cachePath,

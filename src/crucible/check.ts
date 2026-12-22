@@ -1,10 +1,12 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   CrucibleCheckReport,
   FormattedViolation,
   MetricDelta,
 } from './types';
+import { resolveRepoCacheDir } from './cachePaths';
 import {
   getNumber,
   getString,
@@ -25,6 +27,7 @@ import { verifyScannerWitnesses } from './witness';
 import { scanSourceWireBoundaries } from './scanners/wireBoundaryScanner';
 import { scanDeadModules } from './scanners/deadModuleScanner';
 import { DEFAULT_HANDOFF_FILENAME, verifyNextSessionPrompt } from './handoff';
+import { recordLocalSavingsEvent } from './cloud';
 
 export interface CrucibleCheckOptions {
   baseRef?: string;
@@ -40,9 +43,33 @@ const IMPORT_EXPORT_RE = /\b(?:import|export|require)\b/;
 async function resolveBinary(repoPath: string, name: string): Promise<string | null> {
   const localBin = path.join(repoPath, 'node_modules', '.bin', name);
   if (await pathExists(localBin)) return localBin;
-  const crucibleBin = path.resolve(import.meta.dirname, '../../node_modules/.bin', name);
+  const crucibleBin = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../node_modules/.bin',
+    name,
+  );
   if (await pathExists(crucibleBin)) return crucibleBin;
   return null;
+}
+
+async function hasUninstalledDependencies(repoPath: string): Promise<boolean> {
+  const pkgPath = path.join(repoPath, 'package.json');
+  if (!(await pathExists(pkgPath))) return false;
+  if (
+    (await pathExists(path.join(repoPath, 'node_modules'))) ||
+    (await pathExists(path.join(repoPath, '.pnp.cjs')))
+  ) {
+    return false;
+  }
+  try {
+    const parsed = parseJsonUnknown(await fs.readFile(pkgPath, 'utf8'));
+    if (!isRecord(parsed)) return false;
+    const deps = isRecord(parsed['dependencies']) ? Object.keys(parsed['dependencies']).length : 0;
+    const devDeps = isRecord(parsed['devDependencies']) ? Object.keys(parsed['devDependencies']).length : 0;
+    return deps + devDeps > 0;
+  } catch {
+    return false;
+  }
 }
 
 async function resolveBaseCommit(repoPath: string, explicitRef?: string): Promise<string> {
@@ -164,13 +191,16 @@ function parseTscViolations(output: string): FormattedViolation[] {
 async function runIncrementalTypecheck(
   repoPath: string,
 ): Promise<{ totalErrors: number; violations: FormattedViolation[] }> {
+  if (await hasUninstalledDependencies(repoPath)) {
+    return { totalErrors: 0, violations: [] };
+  }
   const tscBin = await resolveBinary(repoPath, 'tsc');
   const rootCfg = path.join(repoPath, 'tsconfig.json');
   if (!tscBin || !(await pathExists(rootCfg))) {
     return { totalErrors: 0, violations: [] };
   }
 
-  const cacheDir = path.join(repoPath, '.alchm', 'cache');
+  const cacheDir = await resolveRepoCacheDir(repoPath);
   await fs.mkdir(cacheDir, { recursive: true });
 
   const refs: string[] = [];
@@ -224,6 +254,9 @@ async function runChangedFilesEslint(
   files: readonly string[],
 ): Promise<{ errors: number; warnings: number; violations: FormattedViolation[] }> {
   if (files.length === 0) return { errors: 0, warnings: 0, violations: [] };
+  if (await hasUninstalledDependencies(repoPath)) {
+    return { errors: 0, warnings: 0, violations: [] };
+  }
   const eslintBin = await resolveBinary(repoPath, 'eslint');
   if (!eslintBin) return { errors: 0, warnings: 0, violations: [] };
 
@@ -307,6 +340,12 @@ export async function runCrucibleCheck(
       requireFullTier: false,
     });
     if (cached) {
+      await recordLocalSavingsEvent({
+        kind: 'receipt_hit',
+        repoName: path.basename(repoPath),
+        tokensSaved: 2500,
+        timeSavedMs: 6500,
+      });
       return {
         passed: true,
         cached: true,

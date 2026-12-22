@@ -7,6 +7,7 @@ import type {
   ReviewVerdict,
 } from './types';
 import { pathExists, runSubprocess, sanitizeSecrets } from './fsWalk';
+import { resolveRepoCacheDir } from './cachePaths';
 import {
   DEFAULT_HANDOFF_FILENAME,
   compileNextSessionPrompt,
@@ -140,7 +141,12 @@ export async function runCrossCheck(
   const mode = options.mode ?? 'review';
   const builderModelId = options.builderModelId ?? 'anthropic:claude-cli';
   const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${mode}`;
-  const runDir = path.join(repoPath, '.alchm', 'runs', runId);
+  const hasBaseline = await pathExists(
+    path.join(repoPath, '.alchm', 'baselines', 'crucible-baseline.json'),
+  );
+  const runDir = hasBaseline
+    ? path.join(repoPath, '.alchm', 'runs', runId)
+    : path.join(await resolveRepoCacheDir(repoPath), 'runs', runId);
 
   const [availableRunners, verifyReport] = await Promise.all([
     discoverModelRunners(),

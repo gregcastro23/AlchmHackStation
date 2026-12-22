@@ -1,8 +1,10 @@
-import { spawn } from 'child_process';
-import { join } from 'path';
+import { spawn } from 'node:child_process';
+import { dirname, join } from 'node:path';
+import { fileURLToPath } from 'node:url';
+import { runSubprocess } from '../../crucible/fsWalk';
 import { c, badges, printTable, printBox } from '../ui';
 
-const rootDir = join(import.meta.dirname, '../../..');
+const rootDir = join(dirname(fileURLToPath(import.meta.url)), '../../..');
 
 interface ProbeResult {
   id: string;
@@ -42,14 +44,11 @@ export async function runAuthCommand(args: string[]): Promise<void> {
   }
 
   // Run probe
-  const proc = Bun.spawn(['bun', join(rootDir, 'scripts/check_cli_auth.ts')], {
+  const proc = await runSubprocess('bun', [join(rootDir, 'scripts/check_cli_auth.ts')], {
     cwd: rootDir,
-    stdout: 'pipe',
-    stderr: 'pipe',
+    timeoutMs: 15_000,
   });
-
-  const rawOut = await new Response(proc.stdout).text();
-  await proc.exited;
+  const rawOut = proc.stdout;
 
   let summary: ProbeSummary;
   try {

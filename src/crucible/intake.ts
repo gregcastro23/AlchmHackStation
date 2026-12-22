@@ -337,7 +337,13 @@ async function detectGhostCandidates(
 async function discoverStack(repoPath: string, datalessSet: ReadonlySet<string>): Promise<StackDiscovery> {
   const pkgPath = path.join(repoPath, 'package.json');
   const hasPackageJson = await pathExists(pkgPath);
+  const hasNodeModules =
+    (await pathExists(path.join(repoPath, 'node_modules'))) ||
+    (await pathExists(path.join(repoPath, '.pnp.cjs')));
+  let hasDeclaredDependencies = false;
+  let packageHasEslintConfig = false;
   let packageName: string | null = null;
+  const depNames = new Set<string>();
   const verificationScripts: Record<string, string> = {};
 
   if (hasPackageJson && !datalessSet.has('package.json')) {
@@ -345,6 +351,16 @@ async function discoverStack(repoPath: string, datalessSet: ReadonlySet<string>)
       const parsed = parseJsonUnknown(await fs.readFile(pkgPath, 'utf8'));
       if (isRecord(parsed)) {
         packageName = getString(parsed, 'name');
+        packageHasEslintConfig = isRecord(parsed['eslintConfig']);
+        for (const section of ['dependencies', 'devDependencies']) {
+          const sec = parsed[section];
+          if (isRecord(sec)) {
+            for (const key of Object.keys(sec)) {
+              depNames.add(key);
+            }
+          }
+        }
+        hasDeclaredDependencies = depNames.size > 0;
         const scripts = parsed['scripts'];
         if (isRecord(scripts)) {
           for (const [key, val] of Object.entries(scripts)) {
@@ -401,12 +417,66 @@ async function discoverStack(repoPath: string, datalessSet: ReadonlySet<string>)
   }
 
   const eslintConfigs: string[] = [];
-  for (const name of ['eslint.config.js', 'eslint.config.mjs', 'eslint.config.cjs', 'eslint.config.ts']) {
+  for (const name of [
+    'eslint.config.js',
+    'eslint.config.mjs',
+    'eslint.config.cjs',
+    'eslint.config.ts',
+    '.eslintrc',
+    '.eslintrc.js',
+    '.eslintrc.cjs',
+    '.eslintrc.json',
+    '.eslintrc.yml',
+    '.eslintrc.yaml',
+  ]) {
     if (await pathExists(path.join(repoPath, name))) eslintConfigs.push(name);
   }
+  if (packageHasEslintConfig) eslintConfigs.push('package.json#eslintConfig');
+
+  const biomeConfigs: string[] = [];
+  for (const name of ['biome.json', 'biome.jsonc']) {
+    if (await pathExists(path.join(repoPath, name))) biomeConfigs.push(name);
+  }
+  const oxlintConfigs: string[] = [];
+  for (const name of ['.oxlintrc.json', 'oxlint.json']) {
+    if (await pathExists(path.join(repoPath, name))) oxlintConfigs.push(name);
+  }
+
+  const linterKind: StackDiscovery['linterKind'] =
+    eslintConfigs.length > 0
+      ? 'eslint'
+      : biomeConfigs.length > 0 || depNames.has('@biomejs/biome')
+        ? 'biome'
+        : oxlintConfigs.length > 0 || depNames.has('oxlint')
+          ? 'oxlint'
+          : 'none';
+  const linterConfigs = [...eslintConfigs, ...biomeConfigs, ...oxlintConfigs];
 
   const hasCargoToml = await pathExists(path.join(repoPath, 'Cargo.toml'));
   const hasPyprojectToml = await pathExists(path.join(repoPath, 'pyproject.toml'));
+
+  const frameworkLabel = depNames.has('next')
+    ? 'Next.js'
+    : depNames.has('astro')
+      ? 'Astro'
+      : depNames.has('vite')
+        ? 'Vite'
+        : depNames.has('hono')
+          ? 'Hono'
+          : depNames.has('fastify')
+            ? 'Fastify'
+            : depNames.has('express')
+              ? 'Express'
+              : hasCargoToml
+                ? 'Rust / Cargo'
+                : hasPyprojectToml
+                  ? 'Python'
+                  : hasPackageJson
+                    ? 'Node.js'
+                    : 'Polyglot';
+
+  const allRepoFiles = await walkRepoFiles(repoPath, { datalessSet, maxFiles: 15_000 });
+  const totalRepoFiles = allRepoFiles.length;
 
   const migrationDirs: string[] = [];
   for (const candidate of ['database/init', 'migrations', 'prisma/migrations', 'supabase/migrations']) {
@@ -442,11 +512,17 @@ async function discoverStack(repoPath: string, datalessSet: ReadonlySet<string>)
   return {
     packageManager,
     hasPackageJson,
+    hasNodeModules,
+    hasDeclaredDependencies,
     packageName,
     lockfiles,
     tsconfigFiles,
     tsconfigReferences,
     eslintConfigs,
+    linterKind,
+    linterConfigs,
+    frameworkLabel,
+    totalRepoFiles,
     hasCargoToml,
     hasPyprojectToml,
     migrationDirs,

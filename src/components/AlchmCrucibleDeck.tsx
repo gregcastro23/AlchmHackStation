@@ -414,6 +414,13 @@ export const AlchmCrucibleDeck: React.FC<AlchmCrucibleDeckProps> = ({ onCommitLo
   const [busy, setBusy] = useState<string | null>(null);
   const [errorMsg, setErrorMsg] = useState<string | null>(null);
   const [copied, setCopied] = useState(false);
+  const [telemetry, setTelemetry] = useState<{
+    linkedDevices: number;
+    reposSynced: number;
+    estimatedTokensSaved: number;
+    receiptHits: number;
+    pendingCodes: string[];
+  }>({ linkedDevices: 0, reposSynced: 0, estimatedTokensSaved: 0, receiptHits: 0, pendingCodes: [] });
 
   const loadWorkspaceData = useCallback(
     async (repoPath: string) => {
@@ -446,11 +453,59 @@ export const AlchmCrucibleDeck: React.FC<AlchmCrucibleDeckProps> = ({ onCommitLo
     [],
   );
 
+  const loadTelemetry = useCallback(async () => {
+    try {
+      const res = await fetch('/api/crucible/telemetry');
+      if (!res.ok) return;
+      const parsed: unknown = JSON.parse(await res.text());
+      if (!isObj(parsed)) return;
+      const totals = isObj(parsed['totals']) ? parsed['totals'] : {};
+      const pendingRaw = Array.isArray(parsed['pendingDevices']) ? parsed['pendingDevices'] : [];
+      const pendingCodes: string[] = [];
+      for (const p of pendingRaw) {
+        if (!isObj(p)) continue;
+        const code = asStr(p, 'userCode');
+        if (code) pendingCodes.push(code);
+      }
+      setTelemetry({
+        linkedDevices: asNum(parsed, 'linkedDevices') ?? 0,
+        reposSynced: asNum(totals, 'reposSynced') ?? 0,
+        estimatedTokensSaved: asNum(totals, 'estimatedTokensSaved') ?? 0,
+        receiptHits: asNum(totals, 'receiptHits') ?? 0,
+        pendingCodes,
+      });
+    } catch {
+      // Telemetry endpoint is optional when running offline
+    }
+  }, []);
+
+  const handleApproveDevice = async (userCode: string) => {
+    setErrorMsg(null);
+    try {
+      const res = await fetch('/api/crucible/auth/device/approve', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ userCode }),
+      });
+      if (!res.ok) {
+        const errData: unknown = JSON.parse(await res.text());
+        throw new Error(isObj(errData) ? (asStr(errData, 'error') ?? 'Approval failed') : 'Approval failed');
+      }
+      onCommitLog?.(`[CRUCIBLE] Approved CLI device code ${userCode}.`, 'success');
+      await loadTelemetry();
+    } catch (err) {
+      setErrorMsg(err instanceof Error ? err.message : 'Device approval failed.');
+    }
+  };
+
   useEffect(() => {
     let active = true;
     const bootstrap = async () => {
       try {
-        const res = await fetch('/api/crucible/workspaces');
+        const [res] = await Promise.all([
+          fetch('/api/crucible/workspaces'),
+          loadTelemetry(),
+        ]);
         const parsed: unknown = JSON.parse(await res.text());
         if (!active) return;
         const data = parseWorkspacesPayload(parsed);
@@ -469,7 +524,7 @@ export const AlchmCrucibleDeck: React.FC<AlchmCrucibleDeckProps> = ({ onCommitLo
     return () => {
       active = false;
     };
-  }, [loadWorkspaceData]);
+  }, [loadTelemetry, loadWorkspaceData]);
 
   const handleSelectRepo = async (repoPath: string) => {
     setSelectedRepo(repoPath);
@@ -711,6 +766,33 @@ export const AlchmCrucibleDeck: React.FC<AlchmCrucibleDeckProps> = ({ onCommitLo
                 <span className="text-[#8f9282]">WITNESSES: READY</span>
               )}
             </div>
+          </div>
+        )}
+
+        {telemetry.pendingCodes.length > 0 && (
+          <div className="border border-[#9ddf2e]/50 bg-[#9ddf2e]/10 px-3 py-2 font-mono text-[11px] text-[#e3e3d8] flex flex-wrap items-center justify-between gap-2">
+            <span>
+              Pending CLI device login: <strong className="text-[#9ddf2e]">{telemetry.pendingCodes[0]}</strong>
+            </span>
+            <button
+              type="button"
+              onClick={() => handleApproveDevice(telemetry.pendingCodes[0])}
+              className="border border-[#9ddf2e] bg-[#9ddf2e]/20 px-2.5 py-1 text-[10px] font-bold uppercase text-[#9ddf2e] hover:bg-[#9ddf2e]/30 cursor-pointer"
+            >
+              Approve CLI Login
+            </button>
+          </div>
+        )}
+
+        {(telemetry.reposSynced > 0 || telemetry.linkedDevices > 0) && (
+          <div className="border border-[#38bdf8]/30 bg-[#38bdf8]/5 px-3 py-1.5 font-mono text-[10px] text-[#c2cab0] flex flex-wrap items-center justify-between gap-2">
+            <span>
+              CLI Sync: <span className="text-[#38bdf8]">{telemetry.linkedDevices} device(s)</span> ·{' '}
+              <span className="text-[#38bdf8]">{telemetry.reposSynced} repo(s)</span>
+            </span>
+            <span className="text-[#9ddf2e]">
+              Saved ~{Math.round(telemetry.estimatedTokensSaved / 1000)}k tokens · {telemetry.receiptHits} receipt hit(s)
+            </span>
           </div>
         )}
 

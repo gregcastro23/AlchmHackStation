@@ -30,3 +30,4 @@ dist-ssr
 .alchm/runs/
 .alchm/cache/
 .alchm/workspaces.json
+packages/*/dist/

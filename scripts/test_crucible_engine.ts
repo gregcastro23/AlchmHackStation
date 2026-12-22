@@ -57,11 +57,23 @@ import {
   COMPLETED_ARCHIVE_REL_PATH,
   previewColdArchive,
 } from '../src/crucible/handoff';
+import http from 'node:http';
 import {
   inspectCrucibleHooks,
   installCrucibleHooks,
   renderPrePushHookScript,
 } from '../src/crucible/hooks';
+import { resolveRepoCacheDir } from '../src/crucible/cachePaths';
+import {
+  renderColdStartDiagnostic,
+  runColdStartDiagnostic,
+} from '../src/crucible/diagnose';
+import {
+  assertMetadataOnlyPayload,
+  startAndPollDeviceLogin,
+  syncMetadataSnapshot,
+} from '../src/crucible/cloud';
+import { computeHealthBreakdown } from '../src/crucible/ratchet';
 import type { DiscoveredModelRunner, FormattedViolation } from '../src/crucible/types';
 
 async function git(cwd: string, args: string[]): Promise<void> {
@@ -1068,6 +1080,244 @@ await test('handoff regexes preserve src/components/home/* and URLs while catchi
     assert.ok(leakVerify.issues.some((i) => i.kind === 'STALE_PATH' && i.ref === 'file:///Users/bob/leak.ts'));
   } finally {
     await fs.rm(dir, { recursive: true, force: true });
+  }
+});
+
+// 23. Zero-footprint cold start on uninstalled repo + --fix boundaries brief
+await test('cold-start scan leaves fresh uninstalled repo 100% clean with concrete file:line fixes', async () => {
+  const dir = await createTempRepo('coldstart');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  try {
+    await fs.writeFile(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'fresh-clone', dependencies: { next: '15.0.0', react: '19.0.0' } }, null, 2),
+      'utf8',
+    );
+    await fs.mkdir(path.join(dir, 'src', 'app', 'api', 'items'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'src', 'app', 'api', 'items', 'route.ts'),
+      [
+        'export async function POST(req: Request) {',
+        '  const body = await req.json();',
+        '  const res = await fetch("https://example.com");',
+        '  const data = (await res.json()) as { id: string };',
+        '  return { body, data };',
+        '}',
+      ].join('\n'),
+      'utf8',
+    );
+    await fs.writeFile(path.join(dir, 'src', 'dead.ts'), 'export const orphan = 1;\n', 'utf8');
+    await git(dir, ['add', '.']);
+    await git(dir, ['commit', '-m', 'seed uninstalled repo']);
+
+    const report = await runColdStartDiagnostic(dir);
+    assert.equal(report.dependenciesInstalled, false);
+    assert.ok(report.health.typeSafety > 0, `Expected typeSafety > 0 on uninstalled clone, got ${report.health.typeSafety}`);
+    assert.ok(report.risks.some((r) => r.sampleLocation?.includes('route.ts')));
+    assert.ok(report.prescriptions.some((p) => p.topic === 'boundaries' && p.pointsGain > 0));
+    const rendered = renderColdStartDiagnostic(report);
+    assert.ok(rendered.includes('ALCHM CRUCIBLE v0.1.0'));
+    assert.ok(rendered.includes('alchm brief --fix boundaries'));
+
+    const fixBrief = await compileTaskBrief(dir, { fixTopic: 'boundaries', maxTokens: 1200 });
+    assert.ok(fixBrief.estimatedTokens <= 1200);
+    assert.ok(fixBrief.xml.includes('fix="boundaries"'));
+    assert.ok(fixBrief.xml.includes('route.ts'));
+
+    // Zero footprint: NO .alchm directory created inside target repo and clean git status
+    const alchmExists = await fs.stat(path.join(dir, '.alchm')).then(() => true, () => false);
+    assert.equal(alchmExists, false, 'cold-start scan must NOT create .alchm/ inside repo');
+    const st = await runSubprocess('git', ['status', '--porcelain'], { cwd: dir, timeoutMs: 4000 });
+    assert.equal(st.stdout.trim(), '');
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 24. Worktree-isolated OS cache paths & clamped-0 sub-score [+N pts] guardrail
+await test('OS cache isolates linked worktrees and axis prescriptions never show +0 pts', async () => {
+  const dir = await createTempRepo('wt-cache');
+  const workRoot = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-wt-cache-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache2-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+  try {
+    const created = await prepareIsolatedWorktree({
+      repoPath: dir,
+      taskSlug: 'cache-iso',
+      baseRef: 'HEAD',
+      symlinkNodeModules: false,
+      workRoot,
+    });
+    const c1 = await resolveRepoCacheDir(dir);
+    const c2 = await resolveRepoCacheDir(created.worktreePath);
+    assert.notEqual(c1, c2, 'linked worktrees must use distinct OS cache dirs');
+
+    // Heavily penalized boundarySafety (clamped to 0) -> full axis fix MUST gain > 0 overall points
+    const penalized = {
+      asAnyProduction: 0,
+      asAnyTest: 0,
+      asUnknownAsProduction: 0,
+      asUnknownAsTest: 0,
+      singleAsProduction: 0,
+      singleAsTest: 0,
+      asConstInfo: 0,
+      nonNullBangProduction: 0,
+      nonNullBangTest: 0,
+      wireJsonCastsProduction: 25,
+      wireJsonCastsTest: 0,
+      jsonParseCastsProduction: 10,
+      jsonParseCastsTest: 0,
+      unvalidatedRequestBodies: 6,
+      deadModules: 0,
+      untrackedSourceFiles: 0,
+      migrationCollisions: 0,
+      tscErrors: 0,
+      tscErrorsByCode: {},
+      eslintErrors: 0,
+      eslintWarnings: 0,
+      eslintByRule: {},
+    };
+    const before = computeHealthBreakdown(penalized, 100);
+    assert.equal(before.boundarySafety, 0);
+    const after = computeHealthBreakdown(
+      { ...penalized, wireJsonCastsProduction: 0, jsonParseCastsProduction: 0, unvalidatedRequestBodies: 0 },
+      100,
+    );
+    assert.ok(after.overall - before.overall > 0);
+
+    await teardownIsolatedWorktree({
+      repoPath: dir,
+      worktreePath: created.worktreePath,
+      deleteBranch: true,
+      branchName: created.branchName,
+    });
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(workRoot, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 25. Device-code login (0o600 credentials) & metadata-only telemetry sync
+await test('device-code login stores 0o600 creds and syncs metadata-only payload', async () => {
+  const dir = await createTempRepo('cloud-sync');
+  const cfgDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-cfg-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache3-'));
+  const prevCfg = process.env['ALCHM_CONFIG_DIR'];
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CONFIG_DIR'] = cfgDir;
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+
+  let syncedPayload: string | null = null;
+  const server = http.createServer((req, res) => {
+    let body = '';
+    req.on('data', (chunk: Buffer) => { body += chunk.toString(); });
+    req.on('end', () => {
+      res.setHeader('Content-Type', 'application/json');
+      if (req.url === '/api/crucible/auth/device/start') {
+        res.end(JSON.stringify({
+          ok: true,
+          deviceSessionId: 'sess-123',
+          userCode: 'ALCH-1111-2222',
+          verificationUrl: 'http://127.0.0.1/?device_code=ALCH-1111-2222',
+        }));
+        return;
+      }
+      if (req.url === '/api/crucible/auth/device/poll') {
+        res.end(JSON.stringify({
+          ok: true,
+          status: 'approved',
+          token: 'alchm_test_tok_999',
+          operatorLabel: 'test-op',
+        }));
+        return;
+      }
+      if (req.url === '/api/crucible/telemetry/sync') {
+        syncedPayload = body;
+        res.end(JSON.stringify({ ok: true }));
+        return;
+      }
+      res.statusCode = 404;
+      res.end(JSON.stringify({ ok: false }));
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+  const addr = server.address();
+  const port = typeof addr === 'object' && addr ? addr.port : 0;
+  const hubUrl = `http://127.0.0.1:${port}`;
+
+  try {
+    const login = await startAndPollDeviceLogin({
+      hubUrl,
+      noBrowser: true,
+      timeoutMs: 5000,
+      pollIntervalMs: 50,
+    });
+    assert.equal(login.ok, true);
+    if (login.ok) {
+      const stat = await fs.stat(login.credentialsPath);
+      assert.equal(stat.mode & 0o777, 0o600, 'credentials.json must have 0o600 mode');
+    }
+
+    const { artifact } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const syncRes = await syncMetadataSnapshot(dir, { baseline: artifact });
+    assert.equal(syncRes.synced, true);
+    assert.ok(syncedPayload !== null);
+    const parsed: unknown = JSON.parse(syncedPayload ?? '{}');
+    assert.equal(assertMetadataOnlyPayload(parsed), true);
+    assert.equal(assertMetadataOnlyPayload({ sourceCode: 'secret' }), false);
+  } finally {
+    await new Promise<void>((resolve) => {
+      server.close(() => resolve());
+    });
+    if (prevCfg === undefined) delete process.env['ALCHM_CONFIG_DIR'];
+    else process.env['ALCHM_CONFIG_DIR'] = prevCfg;
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cfgDir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 26. Standalone @alchm/crucible bundle runs bare under both Bun & plain Node 22+
+await test('standalone @alchm/crucible bundle runs bare under both Bun and Node 22+', async () => {
+  const dir = await createTempRepo('node-bundle');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-oscache4-'));
+  const bundlePath = path.resolve(process.cwd(), 'packages', 'crucible', 'dist', 'cli.mjs');
+  const hasBundle = await fs.stat(bundlePath).then(() => true, () => false);
+  assert.equal(hasBundle, true, 'Run `bun run build:crucible-pkg` before test:crucible');
+
+  const nvmNode = '/Users/cookingwithcastro/.nvm/versions/node/v22.23.1/bin/node';
+  const nodeBin = (await fs.stat(nvmNode).then(() => true, () => false)) ? nvmNode : 'node';
+  const env = { ...process.env, ALCHM_CACHE_DIR: cacheDir };
+
+  try {
+    for (const runtime of ['bun', nodeBin]) {
+      const res = await runSubprocess(runtime, [bundlePath], {
+        cwd: dir,
+        timeoutMs: 15_000,
+        env,
+      });
+      assert.equal(res.exitCode, 0, `${runtime} failed: ${res.stderr}`);
+      assert.ok(res.stdout.includes('ALCHM CRUCIBLE v0.1.0'), `${runtime} missing banner: ${res.stdout}`);
+      const st = await runSubprocess('git', ['status', '--porcelain'], { cwd: dir, timeoutMs: 4000 });
+      assert.equal(st.stdout.trim(), '', `${runtime} dirtied target repo`);
+    }
+  } finally {
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
   }
 });
 

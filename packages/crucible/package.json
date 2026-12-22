@@ -1,0 +1,21 @@
+{
+  "name": "@alchm/crucible",
+  "version": "0.1.0",
+  "description": "Zero-footprint codebase diagnostics, monotonic debt ratchets, token-compressed agent handoffs, and blind cross-model verification.",
+  "type": "module",
+  "license": "MIT",
+  "bin": {
+    "crucible": "./dist/cli.mjs",
+    "alchm": "./dist/cli.mjs"
+  },
+  "files": [
+    "dist",
+    "README.md"
+  ],
+  "engines": {
+    "node": ">=20.11.0"
+  },
+  "dependencies": {
+    "typescript": "^5.9.3 || ^6.0.0"
+  }
+}

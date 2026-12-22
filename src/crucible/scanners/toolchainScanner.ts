@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { fileURLToPath } from 'node:url';
 import type {
   BundleChunkStat,
   IntakeSnapshot,
@@ -9,6 +10,7 @@ import type {
 import {
   getNumber,
   getString,
+  isRecord,
   parseJsonUnknown,
   pathExists,
   runSubprocess,
@@ -29,7 +31,11 @@ const DEFAULT_ESLINT_TIMEOUT_MS = 60_000;
 async function resolveBinary(repoPath: string, name: string): Promise<string | null> {
   const localBin = path.join(repoPath, 'node_modules', '.bin', name);
   if (await pathExists(localBin)) return localBin;
-  const crucibleBin = path.resolve(import.meta.dirname, '../../../node_modules/.bin', name);
+  const crucibleBin = path.resolve(
+    path.dirname(fileURLToPath(import.meta.url)),
+    '../../../node_modules/.bin',
+    name,
+  );
   if (await pathExists(crucibleBin)) return crucibleBin;
   const selfBin = path.join(process.cwd(), 'node_modules', '.bin', name);
   if (await pathExists(selfBin)) return selfBin;
@@ -266,9 +272,20 @@ export async function scanToolchain(
   const migrations = await scanMigrations(repoPath, intake.stack.migrationDirs);
   const bundle = await inspectBundle(repoPath, Boolean(options.withBuild), intake.stack.packageManager);
 
-  if (options.skipToolchain) {
+  const linterKind = intake.stack.linterKind ?? (intake.stack.eslintConfigs.length > 0 ? 'eslint' : 'none');
+  const linterConfigured = linterKind !== 'none';
+  const missingNodeModules = Boolean(
+    intake.stack.hasPackageJson &&
+      intake.stack.hasDeclaredDependencies &&
+      intake.stack.hasNodeModules === false,
+  );
+
+  if (options.skipToolchain || missingNodeModules) {
     return {
       skipped: true,
+      skipReason: options.skipToolchain ? 'flag' : 'dependencies_not_installed',
+      linterKind,
+      linterConfigured,
       tsc: {
         ran: false,
         timedOut: false,
@@ -326,7 +343,7 @@ export async function scanToolchain(
     }
   }
 
-  // ---- ESLint JSON pass ----
+  // ---- Polyglot Linter Pass (ESLint -> Biome -> Oxlint -> Unconfigured) ----
   const eslintBin = await resolveBinary(repoPath, 'eslint');
   let eslintRan = false;
   let eslintTimedOut = false;
@@ -334,7 +351,7 @@ export async function scanToolchain(
   let eslintWarnings = 0;
   let eslintByRule: Record<string, number> = {};
 
-  if (eslintBin && intake.stack.eslintConfigs.length > 0) {
+  if (linterKind === 'eslint' && eslintBin) {
     eslintRan = true;
     const allSrcFiles = await walkRepoFiles(repoPath, {
       extensions: new Set(['.ts', '.tsx', '.js', '.jsx']),
@@ -357,10 +374,74 @@ export async function scanToolchain(
       eslintWarnings = parsed.totalWarnings;
       eslintByRule = parsed.byRule;
     }
+  } else if (linterKind === 'biome') {
+    const biomeBin = path.join(repoPath, 'node_modules', '.bin', 'biome');
+    if (await pathExists(biomeBin)) {
+      eslintRan = true;
+      const res = await runSubprocess(biomeBin, ['check', '--reporter=json', '.'], {
+        cwd: repoPath,
+        timeoutMs: options.eslintTimeoutMs ?? DEFAULT_ESLINT_TIMEOUT_MS,
+      });
+      if (res.timedOut) {
+        eslintTimedOut = true;
+      } else {
+        const jsonStart = res.stdout.indexOf('{');
+        if (jsonStart !== -1) {
+          try {
+            const parsed = parseJsonUnknown(res.stdout.slice(jsonStart));
+            if (isRecord(parsed)) {
+              const summary = parsed['summary'];
+              if (isRecord(summary)) {
+                eslintErrors = getNumber(summary, 'errors') ?? 0;
+                eslintWarnings = getNumber(summary, 'warnings') ?? 0;
+              }
+            }
+          } catch {
+            // Safe fallback on unrecognized biome output
+          }
+        }
+      }
+    }
+  } else if (linterKind === 'oxlint') {
+    const oxlintBin = path.join(repoPath, 'node_modules', '.bin', 'oxlint');
+    if (await pathExists(oxlintBin)) {
+      eslintRan = true;
+      const res = await runSubprocess(oxlintBin, ['--format', 'json', '.'], {
+        cwd: repoPath,
+        timeoutMs: options.eslintTimeoutMs ?? DEFAULT_ESLINT_TIMEOUT_MS,
+      });
+      if (res.timedOut) {
+        eslintTimedOut = true;
+      } else {
+        const jsonStart = res.stdout.indexOf('{');
+        if (jsonStart !== -1) {
+          try {
+            const parsed = parseJsonUnknown(res.stdout.slice(jsonStart));
+            if (isRecord(parsed)) {
+              const diags = parsed['diagnostics'];
+              if (Array.isArray(diags)) {
+                for (const d of diags) {
+                  if (isRecord(d)) {
+                    const sev = getString(d, 'severity');
+                    if (sev === 'error') eslintErrors += 1;
+                    else eslintWarnings += 1;
+                  }
+                }
+              }
+            }
+          } catch {
+            // Safe fallback on unrecognized oxlint output
+          }
+        }
+      }
+    }
   }
 
   return {
     skipped: false,
+    skipReason: null,
+    linterKind,
+    linterConfigured,
     tsc: {
       ran: tscRan,
       timedOut: tscTimedOut,

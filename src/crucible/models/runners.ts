@@ -1,4 +1,3 @@
-import Anthropic from '@anthropic-ai/sdk';
 import type {
   AdversarialFinding,
   AdversarialReviewResult,
@@ -343,14 +342,30 @@ async function runHttpProvider(
   if (runner.provider === 'anthropic') {
     const apiKey = process.env['ANTHROPIC_API_KEY'];
     if (!apiKey) throw new Error('ANTHROPIC_API_KEY not set');
-    const client = new Anthropic({ apiKey });
-    const msg = await client.messages.create({
-      model: runner.model,
-      max_tokens: 2048,
-      messages: [{ role: 'user', content: prompt }],
+    const res = await fetch('https://api.anthropic.com/v1/messages', {
+      method: 'POST',
+      headers: {
+        'x-api-key': apiKey,
+        'anthropic-version': '2023-06-01',
+        'content-type': 'application/json',
+      },
+      body: JSON.stringify({
+        model: runner.model,
+        max_tokens: 2048,
+        messages: [{ role: 'user', content: prompt }],
+      }),
+      signal: AbortSignal.timeout(runner.timeoutMs),
     });
-    const textBlock = msg.content.find((b) => b.type === 'text');
-    return textBlock && 'text' in textBlock ? textBlock.text : '';
+    if (!res.ok) throw new Error(`Anthropic HTTP ${res.status}`);
+    const parsed = parseJsonUnknown(await res.text());
+    if (isRecord(parsed) && Array.isArray(parsed['content'])) {
+      for (const block of parsed['content']) {
+        if (isRecord(block) && getString(block, 'type') === 'text') {
+          return getString(block, 'text') ?? '';
+        }
+      }
+    }
+    return '';
   }
 
   if (runner.provider === 'openai') {

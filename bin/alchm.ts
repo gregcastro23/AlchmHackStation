@@ -49,7 +49,12 @@ async function main() {
   const command = args[0]?.toLowerCase();
   const subArgs = args.slice(1);
 
-  if (!command || command === 'help' || command === '--help' || command === '-h') {
+  if (!command || command.startsWith('--repo') || command === '--ci' || command === '--sync') {
+    await runCrucibleCommand(args);
+    return;
+  }
+
+  if (command === 'help' || command === '--help' || command === '-h') {
     printHelp();
     return;
   }
@@ -93,6 +98,17 @@ async function main() {
 
     case 'crucible':
       await runCrucibleCommand(subArgs);
+      break;
+
+    case 'scan':
+    case 'diagnose':
+    case 'init':
+    case 'login':
+    case 'logout':
+    case 'whoami':
+    case 'open':
+    case 'sync':
+      await runCrucibleCommand([command, ...subArgs]);
       break;
 
     case 'check':

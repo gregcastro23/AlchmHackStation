@@ -35,11 +35,17 @@ export interface WorktreeEntry {
 export interface StackDiscovery {
   packageManager: 'bun' | 'pnpm' | 'npm' | 'yarn' | 'unknown';
   hasPackageJson: boolean;
+  hasNodeModules?: boolean;
+  hasDeclaredDependencies?: boolean;
   packageName: string | null;
   lockfiles: string[];
   tsconfigFiles: string[];
   tsconfigReferences: string[];
   eslintConfigs: string[];
+  linterKind?: 'eslint' | 'biome' | 'oxlint' | 'none';
+  linterConfigs?: string[];
+  frameworkLabel?: string;
+  totalRepoFiles?: number;
   hasCargoToml: boolean;
   hasPyprojectToml: boolean;
   migrationDirs: string[];
@@ -160,6 +166,9 @@ export interface BundleChunkStat {
 
 export interface ToolchainScanResult {
   skipped: boolean;
+  skipReason?: 'flag' | 'dependencies_not_installed' | null;
+  linterKind?: 'eslint' | 'biome' | 'oxlint' | 'none';
+  linterConfigured?: boolean;
   tsc: {
     ran: boolean;
     timedOut: boolean;
@@ -611,4 +620,79 @@ export interface CrucibleSealReport {
   improvements: MetricDelta[];
   graduatedZeroGates: string[];
   violations: FormattedViolation[];
+}
+
+// ---- Crucible Public v0.1.0: Cold-Start Diagnostics, Prescriptions & Ecosystem Sync ----
+
+export type FixTopic = 'boundaries' | 'dead' | 'types' | 'hygiene' | 'init';
+
+export interface ColdStartRiskItem {
+  severity: 'critical' | 'warning' | 'ok';
+  count: number;
+  label: string;
+  detail: string;
+  sampleLocation: string | null;
+}
+
+export interface ColdStartPrescription {
+  rank: number;
+  topic: FixTopic;
+  pointsGain: number;
+  impactBadge: string;
+  summary: string;
+  command: string;
+}
+
+export interface ContextBloatSummary {
+  promptFiles: string[];
+  totalBytes: number;
+  estimatedTokens: number;
+  unarchivedTracks: number;
+  hasCrucibleBaseline: boolean;
+  bloated: boolean;
+  potentialSavedTokens: number;
+}
+
+export interface ColdStartDiagnosticReport {
+  version: string;
+  repoName: string;
+  stackSummary: string;
+  totalFiles: number;
+  dependenciesInstalled: boolean;
+  linterConfigured: boolean;
+  linterKind: string;
+  health: HealthBreakdown;
+  contextBloat: ContextBloatSummary;
+  risks: ColdStartRiskItem[];
+  prescriptions: ColdStartPrescription[];
+  blockingCount: number;
+  durationMs: number;
+}
+
+export interface LocalSavingsSummary {
+  totalSessions: number;
+  receiptHits: number;
+  estimatedTokensSaved: number;
+  wallTimeSavedMs: number;
+}
+
+export interface CloudCredentials {
+  schemaVersion: 1;
+  hubUrl: string;
+  token: string;
+  operatorLabel: string;
+  deviceCode: string;
+  linkedAt: string;
+}
+
+export interface TelemetryMetadataSnapshot {
+  repoName: string;
+  branch: string;
+  headSha: string;
+  sealSha256: string;
+  health: HealthBreakdown;
+  metrics: CrucibleMetricsPayload;
+  zeroGates: string[];
+  savings: LocalSavingsSummary;
+  syncedAt: string;
 }
