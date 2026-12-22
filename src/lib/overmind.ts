@@ -162,6 +162,45 @@ export const OVERMIND_TOOLS: Anthropic.Tool[] = [
     input_schema: { type: 'object', properties: {}, required: [] },
   },
   {
+    name: 'crucible_scan_repo',
+    description:
+      'Run Alchm Crucible verification against an allowlisted repository to inspect baseline seal, control witnesses, AST casts, wire boundaries, dead modules, and diff-guard status.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Optional allowlisted repository path (defaults to AlchmHackStation)' },
+        skipToolchain: { type: 'boolean', description: 'Set true for fast AST-only scan without tsc/eslint' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'crucible_compile_handoff',
+    description:
+      'Compile or bump the repository XML NEXT_SESSION_PROMPT.md state machine from the live sealed Crucible baseline.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Optional allowlisted repository path' },
+      },
+      required: [],
+    },
+  },
+  {
+    name: 'crucible_crosscheck',
+    description:
+      'Run a blind adversarial cross-model review or plan cross-check on an allowlisted repository via /api/crucible/crosscheck.',
+    input_schema: {
+      type: 'object',
+      properties: {
+        repoPath: { type: 'string', description: 'Optional allowlisted repository path' },
+        mode: { type: 'string', enum: ['review', 'plan'], description: 'Cross-check mode' },
+        allowSelfReview: { type: 'boolean', description: 'Allow offline self-review if only one model is available' },
+      },
+      required: [],
+    },
+  },
+  {
     name: 'open_module',
     description:
       'Navigate the operator UI to a station module. Call when your guidance is about a specific module so the operator lands on it.',
@@ -171,6 +210,7 @@ export const OVERMIND_TOOLS: Anthropic.Tool[] = [
         tab: {
           type: 'string',
           enum: [
+            'alchm-crucible',
             'swarm-nexus',
             'mission-control',
             'integration-ops',

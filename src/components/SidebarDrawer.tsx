@@ -19,6 +19,7 @@ export const SidebarDrawer: React.FC<SidebarDrawerProps> = ({
 
   const primaryItems = [
     { id: 'alchm-vessel', label: 'Alchm Vessel', icon: 'science' },
+    { id: 'alchm-crucible', label: 'Alchm Crucible', icon: 'auto_fix_high' },
     { id: 'token2022-hub', label: 'Token-2022 Hub', icon: 'token' },
     { id: 'jing-arena', label: 'Jing Arena Deck', icon: 'swords' },
     { id: 'all-aboard', label: 'All-Aboard Portal', icon: 'door_front' },

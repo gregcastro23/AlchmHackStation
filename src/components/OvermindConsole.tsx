@@ -157,6 +157,45 @@ export const OvermindConsole: React.FC<OvermindConsoleProps> = ({
       return `Stack updated: ${desc}`;
     },
     read_station_state: () => JSON.stringify(getStationState()),
+    crucible_scan_repo: async (input) => {
+      const res = await fetch('/api/crucible/verify', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: typeof input.repoPath === 'string' ? input.repoPath : undefined,
+          skipToolchain: Boolean(input.skipToolchain),
+        }),
+      });
+      const text = await res.text();
+      onCommitLog(`[OVERMIND] Crucible verify executed (HTTP ${res.status}).`, res.ok ? 'success' : 'warning');
+      return text.slice(0, 6000);
+    },
+    crucible_compile_handoff: async (input) => {
+      const res = await fetch('/api/crucible/handoff', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: typeof input.repoPath === 'string' ? input.repoPath : undefined,
+        }),
+      });
+      const text = await res.text();
+      onCommitLog(`[OVERMIND] Crucible handoff compiled (HTTP ${res.status}).`, res.ok ? 'success' : 'warning');
+      return text.slice(0, 4000);
+    },
+    crucible_crosscheck: async (input) => {
+      const res = await fetch('/api/crucible/crosscheck', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          repoPath: typeof input.repoPath === 'string' ? input.repoPath : undefined,
+          mode: input.mode === 'plan' ? 'plan' : 'review',
+          allowSelfReview: Boolean(input.allowSelfReview),
+        }),
+      });
+      const text = await res.text();
+      onCommitLog(`[OVERMIND] Crucible crosscheck completed (HTTP ${res.status}).`, res.ok ? 'success' : 'warning');
+      return text.slice(0, 6000);
+    },
     open_module: (input) => {
       const tab = String(input.tab ?? 'mission-control');
       setActiveTab(tab);

@@ -22,5 +22,5 @@
     "noFallthroughCasesInSwitch": true
   },
   "include": ["src"],
-  "exclude": ["src/cli"]
+  "exclude": ["src/cli", "src/crucible"]
 }

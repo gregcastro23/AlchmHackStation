@@ -233,3 +233,139 @@
 .custom-scrollbar::-webkit-scrollbar-thumb:hover {
   background: #ccff80;
 }
+
+/* Alchm Crucible — Modern Web Guidance progress ring, tabs, and responsive table */
+@property --crucible-value {
+  syntax: '<number>';
+  inherits: true;
+  initial-value: 0;
+}
+
+.crucible-progress-ring-wrapper {
+  position: relative;
+  display: grid;
+  place-items: center;
+}
+
+progress.crucible-progress-ring::-webkit-progress-bar,
+progress.crucible-progress-ring::-webkit-progress-value,
+progress.crucible-progress-ring::-moz-progress-bar {
+  display: none;
+  background: none;
+}
+
+progress.crucible-progress-ring {
+  --size: 132px;
+  --thickness: 12px;
+  --crucible-track: #1f2720;
+  --crucible-fill: #9ddf2e;
+  width: var(--size);
+  height: var(--size);
+  border-radius: 50%;
+  appearance: none;
+  background: conic-gradient(
+    var(--crucible-fill) calc(var(--crucible-value) * 1%),
+    var(--crucible-track) 0
+  );
+  background-clip: border-area;
+  border: var(--thickness) solid transparent;
+  background-origin: border-box;
+  transition: --crucible-value 0s ease-in-out;
+}
+
+@media (prefers-reduced-motion: no-preference) {
+  progress.crucible-progress-ring {
+    transition-duration: 0.4s;
+  }
+}
+
+@supports not (background-clip: border-area) {
+  progress.crucible-progress-ring {
+    mask-image: radial-gradient(
+      transparent calc(50% - var(--thickness)),
+      black calc(50% - var(--thickness) + 0.5px)
+    );
+    border: 0;
+  }
+}
+
+@media (forced-colors: active) {
+  progress.crucible-progress-ring {
+    forced-color-adjust: none;
+    --crucible-fill: CanvasText;
+    --crucible-track: Canvas;
+  }
+}
+
+.crucible-progress-ring-content {
+  position: absolute;
+  text-align: center;
+}
+
+.crucible-tab {
+  position: relative;
+}
+
+.crucible-tab[aria-selected='true']::after {
+  content: '';
+  position: absolute;
+  inset: auto 0 0;
+  border-block-end: 3px solid #9ddf2e;
+}
+
+.crucible-table-wrapper {
+  overflow: auto;
+  max-inline-size: 100%;
+  max-block-size: min(420px, 70vh);
+  container-type: inline-size;
+}
+
+.crucible-findings-table {
+  border-collapse: separate;
+  border-spacing: 0;
+}
+
+.crucible-findings-table thead {
+  position: sticky;
+  inset-block-start: 0;
+  z-index: 1;
+}
+
+.crucible-findings-table tbody th {
+  position: sticky;
+  inset-inline-start: 0;
+  background: #090d0a;
+}
+
+@container (width < 560px) {
+  .crucible-findings-table,
+  .crucible-findings-table thead,
+  .crucible-findings-table tbody,
+  .crucible-findings-table tr,
+  .crucible-findings-table th,
+  .crucible-findings-table td {
+    display: block;
+  }
+
+  .crucible-findings-table thead {
+    display: none;
+  }
+
+  .crucible-findings-table tr {
+    margin-block-end: 0.75rem;
+    border: 1px solid #44483a;
+  }
+
+  .crucible-findings-table td:nth-child(2)::before {
+    content: 'Severity: ';
+    color: #8f9282;
+  }
+  .crucible-findings-table td:nth-child(3)::before {
+    content: 'Finding: ';
+    color: #8f9282;
+  }
+  .crucible-findings-table td:nth-child(4)::before {
+    content: 'Minimal Fix: ';
+    color: #8f9282;
+  }
+}

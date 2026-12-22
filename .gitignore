@@ -25,3 +25,8 @@ dist-ssr
 .vercel
 .env
 *.tsbuildinfo
+
+# Alchm Crucible ephemeral run artifacts, caches & local workspace registry
+.alchm/runs/
+.alchm/cache/
+.alchm/workspaces.json

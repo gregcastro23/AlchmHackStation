@@ -1,3 +1,5 @@
+import type { CrucibleBaselineArtifact } from '../crucible/types';
+
 export interface DiagnosticIssue {
   id: string;
   severity: 'critical' | 'warning' | 'info';
@@ -209,5 +211,69 @@ export function runDiagnostics(
       git
     },
     weakPoints
+  };
+}
+
+export function diagnosticsFromCrucibleBaseline(
+  baseline: CrucibleBaselineArtifact,
+): DiagnosticReport {
+  const m = baseline.metrics;
+  const weakPoints: DiagnosticIssue[] = [];
+
+  if (m.bareJsonCastsProduction > 0 || m.unvalidatedRequestBodies > 0) {
+    weakPoints.push({
+      id: 'crucible_boundaries',
+      severity: 'critical',
+      category: 'security',
+      message: `${m.bareJsonCastsProduction} bare JSON cast(s) and ${m.unvalidatedRequestBodies} unvalidated request body read(s).`,
+      recommendation: 'Replace bare casts with runtime parsers and narrow request bodies before use.',
+    });
+  }
+  if (m.tscErrors > 0 || m.eslintErrors > 0) {
+    weakPoints.push({
+      id: 'crucible_compiler',
+      severity: 'critical',
+      category: 'coverage',
+      message: `${m.tscErrors} TypeScript error(s) and ${m.eslintErrors} ESLint error(s).`,
+      recommendation: 'Run `bun ./bin/alchm.ts crucible verify` and clear compiler/lint blockers.',
+    });
+  }
+  if (m.asAnyProduction > 0 || m.asUnknownAsProduction > 0) {
+    weakPoints.push({
+      id: 'crucible_casts',
+      severity: 'warning',
+      category: 'coverage',
+      message: `${m.asAnyProduction} production as-any and ${m.asUnknownAsProduction} as-unknown-as assertion(s).`,
+      recommendation: 'Burn down unsafe casts and lock progress via `alchm crucible ratchet`.',
+    });
+  }
+  if (m.deadModules > 0) {
+    weakPoints.push({
+      id: 'crucible_dead_modules',
+      severity: 'info',
+      category: 'performance',
+      message: `${m.deadModules} unreachable module(s) detected under src/.`,
+      recommendation: 'Wire or archive unreachable modules to shrink build graph.',
+    });
+  }
+  if (m.untrackedSourceFiles > 0) {
+    weakPoints.push({
+      id: 'crucible_untracked',
+      severity: 'warning',
+      category: 'git',
+      message: `${m.untrackedSourceFiles} untracked source file(s) present.`,
+      recommendation: 'Inspect for iCloud ghosts, commit intended files, or quarantine stale blobs.',
+    });
+  }
+
+  return {
+    score: baseline.health.overall,
+    categories: {
+      security: baseline.health.boundarySafety,
+      performance: baseline.health.architecture,
+      coverage: Math.round((baseline.health.typeSafety + baseline.health.lintHygiene) / 2),
+      git: baseline.health.gitReadiness,
+    },
+    weakPoints,
   };
 }

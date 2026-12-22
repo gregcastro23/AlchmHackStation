@@ -1,0 +1,379 @@
+import fs from 'node:fs/promises';
+import path from 'node:path';
+import type {
+  AdversarialFinding,
+  AdversarialReviewResult,
+  CrossCheckConsensusArtifact,
+  ReviewVerdict,
+} from './types';
+import { pathExists, runSubprocess, sanitizeSecrets } from './fsWalk';
+import {
+  DEFAULT_HANDOFF_FILENAME,
+  compileNextSessionPrompt,
+} from './handoff';
+import { ratchetBaseline, verifyAgainstBaseline } from './ratchet';
+import { discoverModelRunners } from './models/registry';
+import {
+  assertPayloadIsBlind,
+  buildBlindVerifierPayload,
+  executePlanCrossCheck,
+  executeVerifierReview,
+  runHeuristicStaticReview,
+  selectDistinctVerifiers,
+} from './models/runners';
+import { evaluateDiffRisk } from './riskPolicy';
+import type { DiscoveredModelRunner } from './types';
+
+export interface CrossCheckOptions {
+  repoPath: string;
+  mode?: 'review' | 'plan';
+  baseRef?: string;
+  builderModelId?: string;
+  requestedModels?: string[];
+  allowSelfReview?: boolean;
+  applyRatchet?: boolean;
+  skipToolchain?: boolean;
+}
+
+function synthesizeConsensusVerdict(
+  gatesPassed: boolean,
+  reviews: readonly AdversarialReviewResult[],
+): {
+  verdict: ReviewVerdict;
+  confidence: number;
+  blockingFindings: AdversarialFinding[];
+  nonBlockingNotes: string[];
+} {
+  const blockingFindings: AdversarialFinding[] = [];
+  const nonBlockingNotes: string[] = [];
+
+  for (const r of reviews) {
+    blockingFindings.push(...r.blockingFindings);
+    nonBlockingNotes.push(...r.nonBlockingNotes);
+  }
+
+  const hasHighConfCritical = reviews.some(
+    (r) =>
+      r.confidence >= 0.7 &&
+      r.blockingFindings.some((f) => f.severity === 'critical' || f.severity === 'high'),
+  );
+  const anyRequestChanges = reviews.some((r) => r.verdict === 'REQUEST_CHANGES');
+  const anyEscalated = reviews.some((r) => r.verdict === 'ESCALATE');
+
+  let verdict: ReviewVerdict = 'APPROVE_AND_RATCHET';
+  if (!gatesPassed || hasHighConfCritical || anyRequestChanges) {
+    verdict = 'REQUEST_CHANGES';
+  } else if (anyEscalated || reviews.length === 0) {
+    verdict = 'ESCALATE';
+  }
+
+  const confidence =
+    reviews.length > 0
+      ? Number((reviews.reduce((sum, r) => sum + r.confidence, 0) / reviews.length).toFixed(2))
+      : 0;
+
+  return { verdict, confidence, blockingFindings, nonBlockingNotes };
+}
+
+function renderReportMarkdown(artifact: CrossCheckConsensusArtifact): string {
+  const lines = [
+    `# Alchm Crucible Cross-Check Report`,
+    ``,
+    `- **Run ID:** \`${artifact.runId}\``,
+    `- **Mode:** \`${artifact.mode}\``,
+    `- **Repository:** \`${artifact.repoPath}\``,
+    `- **Consensus Verdict:** **${artifact.consensusVerdict}** (confidence: ${artifact.confidence})`,
+    `- **Builder Identity:** \`${artifact.builderModelId}\``,
+    `- **Verifier Models:** ${artifact.verifierModelIds.map((m) => `\`${m}\``).join(', ')}`,
+    `- **Blind Payload Enforced:** ${artifact.blindPayloadVerified ? 'YES' : 'NO'}`,
+    `- **Gates Passed:** ${artifact.gatesPassed ? 'YES' : 'NO'}`,
+    `- **Ratchet Applied:** ${artifact.ratchetApplied ? 'YES' : 'NO'}`,
+    ``,
+    `## Blocking Findings (${artifact.blockingFindings.length})`,
+    ``,
+  ];
+
+  if (artifact.blockingFindings.length === 0) {
+    lines.push('_None._');
+  } else {
+    for (const f of artifact.blockingFindings) {
+      lines.push(
+        `- **[${f.severity.toUpperCase()}]** \`${f.file}:${f.line}\` — ${f.title}  `,
+        `  Proof: ${f.proof}  `,
+        `  Minimal fix: ${f.minimalFix}`,
+      );
+    }
+  }
+
+  lines.push('', '## Non-Blocking Notes', '');
+  if (artifact.nonBlockingNotes.length === 0) {
+    lines.push('_None._');
+  } else {
+    for (const note of artifact.nonBlockingNotes) {
+      lines.push(`- ${note}`);
+    }
+  }
+
+  lines.push('', '## Per-Model Verdicts', '');
+  for (const r of artifact.reviews) {
+    lines.push(`- \`${r.runnerId}\`: **${r.verdict}** (conf=${r.confidence}, ${r.durationMs}ms) — ${r.rawSummary}`);
+  }
+
+  if (artifact.planCheck) {
+    lines.push(
+      '',
+      '## Plan Cross-Check Reconciled XML',
+      '',
+      '```xml',
+      artifact.planCheck.reconciledPromptXml,
+      '```',
+    );
+  }
+
+  return `${lines.join('\n')}\n`;
+}
+
+export async function runCrossCheck(
+  options: CrossCheckOptions,
+): Promise<CrossCheckConsensusArtifact> {
+  const repoPath = path.resolve(options.repoPath);
+  const mode = options.mode ?? 'review';
+  const builderModelId = options.builderModelId ?? 'anthropic:claude-cli';
+  const runId = `${new Date().toISOString().replace(/[:.]/g, '-')}-${mode}`;
+  const runDir = path.join(repoPath, '.alchm', 'runs', runId);
+
+  const [availableRunners, verifyReport] = await Promise.all([
+    discoverModelRunners(),
+    verifyAgainstBaseline(repoPath, {
+      baseRef: options.baseRef,
+      skipToolchain: options.skipToolchain,
+      checkHandoff: false,
+    }),
+  ]);
+
+  // Collect git diff + hard invariants XML
+  const diffRef = verifyReport.live.diffGuard.baseCommit || 'HEAD';
+  const diffRes = await runSubprocess('git', ['--no-optional-locks', 'diff', diffRef], {
+    cwd: repoPath,
+    timeoutMs: 10_000,
+  });
+  const gitDiff = diffRes.exitCode === 0 ? diffRes.stdout : '';
+
+  const changedFiles = [
+    ...new Set([
+      ...verifyReport.live.intake.dirtyTrackedFiles,
+      ...verifyReport.live.intake.untrackedSourceFiles,
+    ]),
+  ];
+  const riskAssessment = await evaluateDiffRisk({ repoPath, changedFiles, gitDiff });
+
+  let verifiers: DiscoveredModelRunner[];
+  let escalationNote: string | null = null;
+  if (options.requestedModels && options.requestedModels.length > 0) {
+    verifiers = selectDistinctVerifiers({
+      availableRunners,
+      builderModelId,
+      requestedAliases: options.requestedModels,
+      allowSelfReview: options.allowSelfReview,
+    });
+  } else if (!riskAssessment.requiresExternalCouncil) {
+    const localRunner = availableRunners.find((r) => r.id === 'local:heuristic-static');
+    verifiers = localRunner
+      ? [localRunner]
+      : selectDistinctVerifiers({
+          availableRunners,
+          builderModelId,
+          allowSelfReview: true,
+        });
+  } else {
+    const externalDistinct = availableRunners.filter(
+      (r) => r.available && r.authenticated && r.circuitState !== 'open' && r.kind !== 'local' && r.id !== builderModelId,
+    );
+    if (externalDistinct.length > 0) {
+      verifiers = externalDistinct.slice(0, 2);
+    } else if (options.allowSelfReview) {
+      verifiers = selectDistinctVerifiers({
+        availableRunners,
+        builderModelId,
+        allowSelfReview: true,
+      });
+    } else {
+      const localRunner = availableRunners.find((r) => r.id === 'local:heuristic-static');
+      verifiers = localRunner ? [localRunner] : [];
+      escalationNote = `High-risk diff escalated (${riskAssessment.reasons.slice(0, 2).join('; ')}), but 0 distinct external models are ready.`;
+    }
+  }
+
+  const handoffPath = path.join(repoPath, DEFAULT_HANDOFF_FILENAME);
+  let handoffXml = '';
+  if (await pathExists(handoffPath)) {
+    try {
+      handoffXml = await fs.readFile(handoffPath, 'utf8');
+    } catch {
+      handoffXml = '';
+    }
+  }
+  const invMatch = /<hard_invariants>[\s\S]*?<\/hard_invariants>/i.exec(handoffXml);
+  const hardInvariantsXml = invMatch ? invMatch[0] : '<hard_invariants />';
+
+  const touchedFilesContext: Array<{ file: string; snippet: string }> = [];
+  for (const rel of verifyReport.live.intake.dirtyTrackedFiles.slice(0, 6)) {
+    const abs = path.join(repoPath, rel);
+    if (!(await pathExists(abs))) continue;
+    try {
+      const content = await fs.readFile(abs, 'utf8');
+      touchedFilesContext.push({ file: rel, snippet: sanitizeSecrets(content, 2000) });
+    } catch {
+      // Ignore unreadable file
+    }
+  }
+
+  const rawGateOutputs = [
+    {
+      gate: 'witnesses',
+      exitCode: verifyReport.live.witnesses.passed ? 0 : 1,
+      stdout: verifyReport.live.witnesses.checks.map((c) => `${c.scanner}=${c.passed}`).join('\n'),
+      stderr: '',
+    },
+    {
+      gate: 'baseline_seal',
+      exitCode: verifyReport.baselineExists && verifyReport.sealValid ? 0 : 1,
+      stdout: `sealValid=${verifyReport.sealValid} baselineExists=${verifyReport.baselineExists}`,
+      stderr: verifyReport.sealValid ? '' : 'Baseline missing or SHA-256 seal mismatch',
+    },
+    {
+      gate: 'diff_guard',
+      exitCode: verifyReport.live.diffGuard.passed ? 0 : 1,
+      stdout: `filesChanged=${verifyReport.live.diffGuard.filesChanged} violations=${verifyReport.live.diffGuard.totalAddedViolations}`,
+      stderr: verifyReport.live.diffGuard.violations
+        .slice(0, 5)
+        .map((v) => `${v.file}:${v.line} +${v.delta} ${v.kind}`)
+        .join('\n'),
+    },
+    {
+      gate: 'ratchet_regressions',
+      exitCode: verifyReport.regressions.length === 0 ? 0 : 1,
+      stdout: `regressions=${verifyReport.regressions.length} improvements=${verifyReport.improvements.length}`,
+      stderr: verifyReport.regressions.map((r) => `${r.metric}: ${r.baseline} -> ${r.current}`).join('\n'),
+    },
+  ];
+
+  const blindPayload = buildBlindVerifierPayload({
+    repoName: verifyReport.live.intake.repoName,
+    baseRef: verifyReport.live.diffGuard.baseRef,
+    baseCommit: verifyReport.live.diffGuard.baseCommit,
+    gitDiff,
+    touchedFilesContext,
+    hardInvariantsXml,
+    rawGateOutputs,
+  });
+  const blindPayloadVerified = assertPayloadIsBlind(blindPayload);
+
+  const gatesPassed =
+    verifyReport.live.witnesses.passed &&
+    verifyReport.live.diffGuard.passed &&
+    verifyReport.regressions.length === 0 &&
+    (verifyReport.baselineExists ? verifyReport.sealValid : true);
+
+  let reviews: AdversarialReviewResult[];
+  let planCheck: CrossCheckConsensusArtifact['planCheck'];
+
+  if (mode === 'plan') {
+    const drafter =
+      availableRunners.find((r) => r.id === builderModelId) ?? verifiers[0];
+    const critic = verifiers[0];
+    const objMatch = /<objective\b[^>]*name="([^"]+)"/i.exec(handoffXml);
+    const targetObjective = objMatch ? objMatch[1] : 'Top priority backlog objective';
+    planCheck = await executePlanCrossCheck({
+      drafter,
+      critic,
+      targetObjective,
+      handoffXml,
+      repoPath,
+    });
+    reviews = [
+      {
+        runnerId: critic.id,
+        verdict: planCheck.critiqueFindings.length === 0 ? 'APPROVE_AND_RATCHET' : 'REQUEST_CHANGES',
+        confidence: 0.85,
+        axes: {
+          specConformance: planCheck.critiqueFindings.length === 0 ? 0.92 : 0.65,
+          securityAndEdgeCases: 0.9,
+          typeAndBoundarySafety: 0.9,
+          regressionRisk: 0.85,
+        },
+        blockingFindings: planCheck.critiqueFindings,
+        nonBlockingNotes: [`Reconciled plan drafted by ${drafter.id} and critiqued by ${critic.id}.`],
+        durationMs: 1,
+        rawSummary: `Plan cross-check finished with ${planCheck.critiqueFindings.length} finding(s).`,
+      },
+    ];
+  } else if (escalationNote) {
+    const base = runHeuristicStaticReview(blindPayload, 'local:heuristic-static');
+    reviews = [
+      {
+        ...base,
+        verdict: 'ESCALATE',
+        nonBlockingNotes: [escalationNote, ...base.nonBlockingNotes],
+        rawSummary: escalationNote,
+      },
+    ];
+  } else {
+    reviews = await Promise.all(
+      verifiers.map((v) => executeVerifierReview(v, blindPayload, repoPath)),
+    );
+  }
+
+  const consensus = synthesizeConsensusVerdict(gatesPassed, reviews);
+
+  let ratchetApplied = false;
+  if (options.applyRatchet && consensus.verdict === 'APPROVE_AND_RATCHET') {
+    const lock = await ratchetBaseline(repoPath, {
+      baseRef: options.baseRef,
+      skipToolchain: options.skipToolchain,
+    });
+    if (lock.written && lock.baseline) {
+      ratchetApplied = true;
+      const updatedXml = await compileNextSessionPrompt({
+        repoPath,
+        intake: verifyReport.live.intake,
+        baseline: lock.baseline,
+        assertions: verifyReport.live.assertions,
+        wireBoundary: verifyReport.live.wireBoundary,
+        deadModules: verifyReport.live.deadModules,
+        crossCheckFindings: consensus.blockingFindings,
+      });
+      await fs.writeFile(handoffPath, updatedXml, 'utf8');
+    }
+  }
+
+  const verdictPath = path.join(runDir, 'verdict.json');
+  const reportPath = path.join(runDir, 'report.md');
+  const artifact: CrossCheckConsensusArtifact = {
+    runId,
+    mode,
+    repoPath,
+    createdAt: new Date().toISOString(),
+    builderModelId,
+    verifierModelIds: verifiers.map((v) => v.id),
+    blindPayloadVerified,
+    selfReviewAllowed: Boolean(options.allowSelfReview),
+    consensusVerdict: consensus.verdict,
+    confidence: consensus.confidence,
+    gatesPassed,
+    blockingFindings: consensus.blockingFindings,
+    nonBlockingNotes: consensus.nonBlockingNotes,
+    reviews,
+    planCheck,
+    riskAssessment,
+    ratchetApplied,
+    verdictPath,
+    reportPath,
+  };
+
+  await fs.mkdir(runDir, { recursive: true });
+  await fs.writeFile(verdictPath, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
+  await fs.writeFile(reportPath, renderReportMarkdown(artifact), 'utf8');
+
+  return artifact;
+}
