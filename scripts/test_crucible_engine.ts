@@ -12,7 +12,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inspectCodebase } from '../src/crucible/intake';
-import { runSubprocess, sanitizeSecrets } from '../src/crucible/fsWalk';
+import { runSubprocess, sanitizeSecrets, walkRepoFiles } from '../src/crucible/fsWalk';
 import { scanSourceAssertions } from '../src/crucible/scanners/assertionsScanner';
 import { scanSourceWireBoundaries } from '../src/crucible/scanners/wireBoundaryScanner';
 import { scanDeadModules } from '../src/crucible/scanners/deadModuleScanner';
@@ -68,6 +68,7 @@ import {
 } from '../src/crucible/hooks';
 import { resolveRepoCacheDir } from '../src/crucible/cachePaths';
 import {
+  CRUCIBLE_PUBLIC_VERSION,
   renderColdStartDiagnostic,
   runColdStartDiagnostic,
 } from '../src/crucible/diagnose';
@@ -1121,7 +1122,7 @@ await test('cold-start scan leaves fresh uninstalled repo 100% clean with concre
     assert.ok(report.risks.some((r) => r.sampleLocation?.includes('route.ts')));
     assert.ok(report.prescriptions.some((p) => p.topic === 'boundaries' && p.pointsGain > 0));
     const rendered = renderColdStartDiagnostic(report);
-    assert.ok(rendered.includes('ALCHM CRUCIBLE v0.1.0'));
+    assert.ok(rendered.includes(`ALCHM CRUCIBLE v${CRUCIBLE_PUBLIC_VERSION}`));
     assert.ok(rendered.includes('alchm brief --fix boundaries'));
 
     const fixBrief = await compileTaskBrief(dir, { fixTopic: 'boundaries', maxTokens: 1200 });
@@ -1314,7 +1315,7 @@ await test('standalone @alchm/crucible bundle runs bare under both Bun and Node 
         env,
       });
       assert.equal(res.exitCode, 0, `${runtime} failed: ${res.stderr}`);
-      assert.ok(res.stdout.includes('ALCHM CRUCIBLE v0.1.0'), `${runtime} missing banner: ${res.stdout}`);
+      assert.ok(res.stdout.includes(`ALCHM CRUCIBLE v${CRUCIBLE_PUBLIC_VERSION}`), `${runtime} missing banner: ${res.stdout}`);
       const st = await runSubprocess('git', ['status', '--porcelain'], { cwd: dir, timeoutMs: 4000 });
       assert.equal(st.stdout.trim(), '', `${runtime} dirtied target repo`);
     }
@@ -1696,6 +1697,105 @@ await test('crosscheck validates API keys, unwraps JSON envelopes, and classifie
     await fs.rm(dir, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });
     await fs.rm(emptyHome, { recursive: true, force: true });
+  }
+});
+
+// 30. .gitignore-aware walkRepoFiles, spaces, unstaged deletions, non-git fallback & v0.1.1 version parity
+await test('walkRepoFiles respects .gitignore, handles unstaged deletions, and falls back outside git', async () => {
+  assert.equal(CRUCIBLE_PUBLIC_VERSION, '0.1.1');
+  const repoRoot = path.resolve(import.meta.dirname, '..');
+  const pkgRaw = await fs.readFile(path.join(repoRoot, 'packages', 'crucible', 'package.json'), 'utf8');
+  const pkgParsed: unknown = JSON.parse(pkgRaw);
+  assert.ok(pkgParsed !== null && typeof pkgParsed === 'object' && 'version' in pkgParsed);
+  assert.equal(pkgParsed.version, CRUCIBLE_PUBLIC_VERSION);
+
+  const dir = await createTempRepo('gitignore-walk');
+  const nonGitDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-nongit-'));
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-gi-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  process.env['ALCHM_CACHE_DIR'] = cacheDir;
+
+  try {
+    await fs.writeFile(
+      path.join(dir, '.gitignore'),
+      'wten-migration-ui-components/\nscratch/\npackages/ignored-pkg/\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'deletable.ts'),
+      'export const gone = 1;\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'file with spaces.ts'),
+      'export const spaced = 2;\n',
+      'utf8',
+    );
+    await git(dir, ['add', '.']);
+    await git(dir, ['commit', '-m', 'add gitignore, deletable, and spaced file']);
+
+    await captureBaseline(dir, { skipToolchain: true, force: true });
+    await git(dir, ['add', '.alchm/baselines/crucible-baseline.json']);
+    await git(dir, ['commit', '-m', 'commit baseline']);
+
+    // Populate .gitignore'd folders with heavy casts, wire casts, and a bogus nested tsconfig
+    await fs.mkdir(path.join(dir, 'wten-migration-ui-components', '__tests__'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'scratch'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'packages', 'ignored-pkg'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'wten-migration-ui-components', '__tests__', 'heavy.test.tsx'),
+      "export const bad1 = (1 as any);\nexport async function f() { return (await (await fetch('/a')).json()) as { x: number }; }\n",
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'scratch', 'experiment.ts'),
+      "export const bad2 = (null as any);\nexport const bad3 = ('x' as unknown as number);\n",
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'packages', 'ignored-pkg', 'tsconfig.json'),
+      '{ "compilerOptions": { "paths": { "@broken/*": ["./nope/*"] } } }\n',
+      'utf8',
+    );
+
+    const walkedBeforeDelete = await walkRepoFiles(dir);
+    assert.ok(walkedBeforeDelete.includes('src/file with spaces.ts'));
+    assert.ok(walkedBeforeDelete.includes('src/deletable.ts'));
+    assert.ok(!walkedBeforeDelete.some((f) => f.startsWith('wten-migration-ui-components/')));
+    assert.ok(!walkedBeforeDelete.some((f) => f.startsWith('scratch/')));
+    assert.ok(!walkedBeforeDelete.some((f) => f.startsWith('packages/ignored-pkg/')));
+
+    const verifyClean = await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+    assert.equal(verifyClean.regressions.length, 0);
+    assert.equal(verifyClean.live.metrics.asAnyTest, 0);
+    assert.equal(verifyClean.live.metrics.asAnyProduction, 0);
+    assert.equal(verifyClean.live.metrics.wireJsonCastsTest, 0);
+
+    // Unstaged deletion of tracked file must not throw ENOENT
+    await fs.unlink(path.join(dir, 'src', 'deletable.ts'));
+    const walkedAfterDelete = await walkRepoFiles(dir);
+    assert.ok(!walkedAfterDelete.includes('src/deletable.ts'));
+    assert.ok(walkedAfterDelete.includes('src/file with spaces.ts'));
+    const diagAfterDelete = await runColdStartDiagnostic(dir, { skipToolchain: true });
+    assert.ok(diagAfterDelete.totalFiles >= 2);
+    const verifyAfterDelete = await verifyAgainstBaseline(dir, { skipToolchain: true, checkHandoff: false });
+    assert.equal(verifyAfterDelete.regressions.length, 0);
+
+    // Non-git fallback walker test
+    await fs.mkdir(path.join(nonGitDir, 'src'), { recursive: true });
+    await fs.mkdir(path.join(nonGitDir, 'node_modules', 'fake'), { recursive: true });
+    await fs.writeFile(path.join(nonGitDir, 'src', 'plain.ts'), 'export const ok = true;\n', 'utf8');
+    await fs.writeFile(path.join(nonGitDir, 'node_modules', 'fake', 'index.ts'), 'export const nm = 1;\n', 'utf8');
+    const nonGitFiles = await walkRepoFiles(nonGitDir);
+    assert.deepEqual(nonGitFiles, ['src/plain.ts']);
+    const nonGitDiag = await runColdStartDiagnostic(nonGitDir, { skipToolchain: true });
+    assert.equal(nonGitDiag.totalFiles, 1);
+  } finally {
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(nonGitDir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
   }
 });
 

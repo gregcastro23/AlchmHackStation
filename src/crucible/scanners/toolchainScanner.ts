@@ -45,21 +45,25 @@ async function resolveBinary(repoPath: string, name: string): Promise<string | n
 async function scanMigrations(
   repoPath: string,
   migrationDirs: readonly string[],
+  datalessSet: ReadonlySet<string>,
 ): Promise<MigrationCollisionResult> {
   if (migrationDirs.length === 0) {
     return { migrationDir: null, totalFiles: 0, duplicatePrefixes: [] };
   }
 
   const migrationDir = migrationDirs[0];
-  const fullDir = path.join(repoPath, migrationDir);
-  let entries: string[];
-  try {
-    entries = (await fs.readdir(fullDir))
-      .filter((f) => f.endsWith('.sql') && !/\s\d+\.sql$/.test(f))
-      .sort();
-  } catch {
-    return { migrationDir, totalFiles: 0, duplicatePrefixes: [] };
-  }
+  const cleanMigDir = migrationDir.replace(/\\/g, '/').replace(/\/+$/, '');
+  const walkedSql = await walkRepoFiles(repoPath, {
+    subDirs: [cleanMigDir],
+    extensions: new Set(['.sql']),
+    datalessSet,
+    maxFiles: 5000,
+  });
+  const entries = walkedSql
+    .filter((rel) => path.posix.dirname(rel) === cleanMigDir)
+    .map((rel) => path.posix.basename(rel))
+    .filter((f) => !/\s\d+\.sql$/.test(f))
+    .sort((a, b) => a.localeCompare(b));
 
   const repoConfig = await loadCrucibleRepoConfig(repoPath);
   const floor = repoConfig.migrations.uniquePrefixFloor;
@@ -269,7 +273,11 @@ export async function scanToolchain(
   intake: IntakeSnapshot,
   options: ToolchainScanOptions = {},
 ): Promise<ToolchainScanResult> {
-  const migrations = await scanMigrations(repoPath, intake.stack.migrationDirs);
+  const migrations = await scanMigrations(
+    repoPath,
+    intake.stack.migrationDirs,
+    new Set<string>(intake.datalessFiles),
+  );
   const bundle = await inspectBundle(repoPath, Boolean(options.withBuild), intake.stack.packageManager);
 
   const linterKind = intake.stack.linterKind ?? (intake.stack.eslintConfigs.length > 0 ? 'eslint' : 'none');

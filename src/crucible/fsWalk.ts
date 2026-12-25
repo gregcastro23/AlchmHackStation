@@ -251,14 +251,108 @@ export interface WalkOptions {
   maxFiles?: number;
 }
 
-export async function walkRepoFiles(repoPath: string, options: WalkOptions = {}): Promise<string[]> {
-  const datalessSet = options.datalessSet ?? (await detectDatalessFiles(repoPath));
+const LSTAT_BATCH_SIZE = 512;
+
+async function walkRepoFilesViaGit(
+  resolvedRepo: string,
+  options: WalkOptions,
+  datalessSet: ReadonlySet<string>,
+  maxFiles: number,
+): Promise<string[] | null> {
+  const subDirArgs: string[] = [];
+  if (options.subDirs && options.subDirs.length > 0) {
+    const existingSubDirs: string[] = [];
+    let scanWholeRepo = false;
+    for (const sub of options.subDirs) {
+      const cleanSub = sub.replace(/\\/g, '/').replace(/^\.\//, '').replace(/\/+$/, '');
+      if (!cleanSub) {
+        if (await pathExists(resolvedRepo)) {
+          scanWholeRepo = true;
+        }
+        continue;
+      }
+      if (await pathExists(path.join(resolvedRepo, cleanSub))) {
+        existingSubDirs.push(cleanSub);
+      }
+    }
+    if (!scanWholeRepo) {
+      if (existingSubDirs.length === 0) return [];
+      subDirArgs.push('--', ...existingSubDirs);
+    }
+  }
+
+  const lsRes = await runSubprocess(
+    'git',
+    [
+      '--no-optional-locks',
+      'ls-files',
+      '-z',
+      '--cached',
+      '--others',
+      '--exclude-standard',
+      ...subDirArgs,
+    ],
+    { cwd: resolvedRepo, timeoutMs: 10_000 },
+  );
+  if (lsRes.exitCode !== 0 || lsRes.timedOut) {
+    return null;
+  }
+
+  const seen = new Set<string>();
+  const candidates: string[] = [];
+  for (const rawEntry of lsRes.stdout.split('\0')) {
+    const relPath = rawEntry.replace(/\\/g, '/').replace(/\/+$/, '');
+    if (!relPath || seen.has(relPath)) continue;
+    seen.add(relPath);
+
+    const segments = relPath.split('/');
+    if (segments.some((seg) => EXCLUDED_DIRS.has(seg))) continue;
+    if (datalessSet.has(relPath)) continue;
+
+    if (options.extensions) {
+      const ext = path.extname(relPath).toLowerCase();
+      if (!options.extensions.has(ext)) continue;
+    }
+
+    candidates.push(relPath);
+  }
+
+  candidates.sort((a, b) => a.localeCompare(b));
+
   const collected: string[] = [];
-  const maxFiles = options.maxFiles ?? 25_000;
+  for (let offset = 0; offset < candidates.length && collected.length < maxFiles; offset += LSTAT_BATCH_SIZE) {
+    const slice = candidates.slice(offset, offset + LSTAT_BATCH_SIZE);
+    const validated = await mapWithConcurrency(slice, MAX_FILE_CONCURRENCY, async (relPath) => {
+      try {
+        const st = await fs.lstat(path.join(resolvedRepo, relPath));
+        if (st.isSymbolicLink() || !st.isFile()) return null;
+        if (st.size > MAX_SCAN_FILE_BYTES) return null;
+        return relPath;
+      } catch {
+        // Ignore unstaged deleted --cached paths, EACCES, or transient races
+        return null;
+      }
+    });
+    for (const relPath of validated) {
+      if (collected.length >= maxFiles) break;
+      if (relPath !== null) collected.push(relPath);
+    }
+  }
+
+  return collected;
+}
+
+async function walkRepoFilesViaReaddir(
+  resolvedRepo: string,
+  options: WalkOptions,
+  datalessSet: ReadonlySet<string>,
+  maxFiles: number,
+): Promise<string[]> {
+  const collected: string[] = [];
   const roots =
     options.subDirs && options.subDirs.length > 0
-      ? options.subDirs.map((sub) => path.join(repoPath, sub))
-      : [repoPath];
+      ? options.subDirs.map((sub) => path.join(resolvedRepo, sub))
+      : [resolvedRepo];
 
   const stack: string[] = [];
   for (const root of roots) {
@@ -281,7 +375,7 @@ export async function walkRepoFiles(repoPath: string, options: WalkOptions = {})
       if (EXCLUDED_DIRS.has(entry.name)) continue;
 
       const fullPath = path.join(currentDir, entry.name);
-      const relPath = path.relative(repoPath, fullPath).replace(/\\/g, '/');
+      const relPath = path.relative(resolvedRepo, fullPath).replace(/\\/g, '/');
 
       if (entry.isSymbolicLink()) continue;
 
@@ -311,6 +405,17 @@ export async function walkRepoFiles(repoPath: string, options: WalkOptions = {})
 
   collected.sort((a, b) => a.localeCompare(b));
   return collected;
+}
+
+export async function walkRepoFiles(repoPath: string, options: WalkOptions = {}): Promise<string[]> {
+  const resolvedRepo = path.resolve(repoPath);
+  const datalessSet = options.datalessSet ?? (await detectDatalessFiles(resolvedRepo));
+  const maxFiles = options.maxFiles ?? 25_000;
+
+  const gitFiles = await walkRepoFilesViaGit(resolvedRepo, options, datalessSet, maxFiles);
+  if (gitFiles !== null) return gitFiles;
+
+  return walkRepoFilesViaReaddir(resolvedRepo, options, datalessSet, maxFiles);
 }
 
 // ---- Canonical JSON & SHA-256 content sealing ----

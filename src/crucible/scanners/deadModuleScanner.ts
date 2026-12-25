@@ -74,6 +74,7 @@ export interface TsconfigGraphConfig {
 async function discoverSubprojectTsconfigs(
   repoPath: string,
   rootRefs: readonly string[],
+  datalessSet: ReadonlySet<string>,
 ): Promise<string[]> {
   const configs = new Set<string>();
   for (const ref of rootRefs) {
@@ -86,17 +87,16 @@ async function discoverSubprojectTsconfigs(
   }
   const pkgsDir = path.join(repoPath, 'packages');
   if (await pathExists(pkgsDir)) {
-    try {
-      const entries = await fs.readdir(pkgsDir, { withFileTypes: true });
-      for (const entry of entries) {
-        if (!entry.isDirectory()) continue;
-        const relCfg = `packages/${entry.name}/tsconfig.json`;
-        if (await pathExists(path.join(repoPath, relCfg))) {
-          configs.add(relCfg);
-        }
+    const pkgConfigs = await walkRepoFiles(repoPath, {
+      subDirs: ['packages'],
+      extensions: new Set(['.json']),
+      datalessSet,
+      maxFiles: 2000,
+    });
+    for (const rel of pkgConfigs) {
+      if (/^packages\/[^/]+\/tsconfig\.json$/.test(rel)) {
+        configs.add(rel);
       }
-    } catch {
-      // Ignore unreadable packages dir
     }
   }
   return [...configs].sort((a, b) => a.localeCompare(b));
@@ -176,7 +176,7 @@ export async function loadTsconfigGraphConfig(
   }
 
   // Load scoped path aliases from solution-style referenced subprojects & packages/*/tsconfig.json
-  const subConfigs = await discoverSubprojectTsconfigs(repoPath, rootRefs);
+  const subConfigs = await discoverSubprojectTsconfigs(repoPath, rootRefs, datalessSet);
   for (const subRel of subConfigs) {
     if (subRel === 'tsconfig.json' || subRel === 'tsconfig.app.json' || datalessSet.has(subRel)) continue;
     const subAbs = path.join(repoPath, subRel);
@@ -570,15 +570,17 @@ export async function scanDeadModules(
   await seedPackageManifest('');
   const pkgsRoot = path.join(repoPath, 'packages');
   if (await pathExists(pkgsRoot)) {
-    try {
-      const entries = await fs.readdir(pkgsRoot, { withFileTypes: true });
-      for (const entry of entries) {
-        if (entry.isDirectory()) {
-          await seedPackageManifest(`packages/${entry.name}`);
-        }
+    const pkgManifests = await walkRepoFiles(repoPath, {
+      subDirs: ['packages'],
+      extensions: new Set(['.json']),
+      datalessSet,
+      maxFiles: 2000,
+    });
+    for (const rel of pkgManifests) {
+      const m = /^packages\/([^/]+)\/package\.json$/.exec(rel);
+      if (m && m[1]) {
+        await seedPackageManifest(`packages/${m[1]}`);
       }
-    } catch {
-      // Ignore unreadable packages dir
     }
   }
 
