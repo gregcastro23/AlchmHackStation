@@ -1799,6 +1799,194 @@ await test('walkRepoFiles respects .gitignore, handles unstaged deletions, and f
   }
 });
 
+// 31. TypeSafe Jev 1.16 Tier-1 System One cascade, truth-table bands, and failure surfacing
+await test('TypeSafe Jev 1.16 cascade handles clean approve, hazard block, uncertain escalate, and HTTP 500', async () => {
+  const scrubbed = sanitizeSecrets('token=apikey_1234567890abcdef_1234567890abcdef1234567890');
+  assert.ok(!scrubbed.includes('apikey_1234567890abcdef'));
+  assert.ok(scrubbed.includes('[REDACTED]'));
+
+  const dir = await createTempRepo('jev-cascade');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-jev-cache-'));
+  const emptyHome = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-jev-home-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  const prevUrl = process.env['ALCHM_TYPESAFE_API_URL'];
+  const prevTsKey = process.env['TYPESAFE_API_KEY'];
+  const prevAnthropicKey = process.env['ANTHROPIC_API_KEY'];
+  const prevOpenAiKey = process.env['OPENAI_API_KEY'];
+  const prevGeminiKey = process.env['GEMINI_API_KEY'];
+  const prevGoogleKey = process.env['GOOGLE_API_KEY'];
+  const prevOpenRouterKey = process.env['OPENROUTER_API_KEY'];
+  const prevHome = process.env['HOME'];
+
+  let mockStatus = 200;
+  let mockAccessProb = 0.04;
+  let mockScope = 'runtime_application_logic';
+  let mockProtocolProb = 0.05;
+  let seenAuth = '';
+
+  const server = http.createServer((req, res) => {
+    const authHeader = req.headers['authorization'];
+    seenAuth = typeof authHeader === 'string' ? authHeader : '';
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      res.writeHead(mockStatus, { 'Content-Type': 'application/json' });
+      if (mockStatus !== 200) {
+        res.end(JSON.stringify({ error: 'internal error' }));
+        return;
+      }
+      const rawBody = Buffer.concat(chunks).toString('utf8');
+      const parsedBody: unknown = JSON.parse(rawBody);
+      const qKeys: string[] = [];
+      if (
+        parsedBody !== null &&
+        typeof parsedBody === 'object' &&
+        'questions' in parsedBody &&
+        parsedBody.questions !== null &&
+        typeof parsedBody.questions === 'object'
+      ) {
+        qKeys.push(...Object.keys(parsedBody.questions));
+      }
+      const answers: Record<string, unknown> = {};
+      for (const k of qKeys) {
+        if (k === 'change_scope') {
+          answers[k] = {
+            type: 'choice',
+            choice: mockScope,
+            confidence: 0.9,
+            probabilities: {
+              docs_or_comments: 0.02,
+              types_or_tests_only: 0.03,
+              ui_styling_or_layout: 0.02,
+              runtime_application_logic: mockScope === 'runtime_application_logic' ? 0.88 : 0.05,
+              security_storage_or_protocol: mockProtocolProb,
+            },
+          };
+        } else if (k === 'fits_standard_scope') {
+          answers[k] = { type: 'noul', noul: 0.96 };
+        } else if (k === 'weakens_access_check') {
+          answers[k] = { type: 'noul', noul: mockAccessProb };
+        } else {
+          answers[k] = { type: 'noul', noul: 0.04 };
+        }
+      }
+      res.end(
+        JSON.stringify({
+          model: 'jev-1.16.0',
+          answers,
+          usage: { input_tokens: 420, output_tokens: 0 },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => {
+    server.listen(0, '127.0.0.1', () => resolve());
+  });
+
+  try {
+    const addr = server.address();
+    assert.ok(addr && typeof addr !== 'string', 'mock server address must be a TCP socket');
+    process.env['ALCHM_CACHE_DIR'] = cacheDir;
+    process.env['ALCHM_TYPESAFE_API_URL'] = `http://127.0.0.1:${addr.port}/v1/systemone`;
+    process.env['TYPESAFE_API_KEY'] = 'apikey_testloopback_1234567890abcdef';
+    delete process.env['ANTHROPIC_API_KEY'];
+    delete process.env['OPENAI_API_KEY'];
+    delete process.env['GEMINI_API_KEY'];
+    delete process.env['GOOGLE_API_KEY'];
+    delete process.env['OPENROUTER_API_KEY'];
+    process.env['HOME'] = emptyHome;
+
+    await captureBaseline(dir, { skipToolchain: true, force: true });
+    await git(dir, ['add', '.alchm/baselines/crucible-baseline.json']);
+    await git(dir, ['commit', '-m', 'add baseline']);
+
+    // High-risk path trigger (package.json edit) forces Tier-1 Jev cascade evaluation
+    await fs.writeFile(
+      path.join(dir, 'package.json'),
+      JSON.stringify({ name: 'test-jev-cascade', private: true, version: '1.0.1' }, null, 2),
+      'utf8',
+    );
+
+    // Case A: Benign non-protocol diff -> Tier-1 approves and saves request/response JSON
+    mockStatus = 200;
+    mockAccessProb = 0.04;
+    mockScope = 'runtime_application_logic';
+    mockProtocolProb = 0.05;
+    const cleanRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      skipToolchain: true,
+    });
+    assert.equal(seenAuth, 'Bearer apikey_testloopback_1234567890abcdef');
+    assert.equal(cleanRun.consensusVerdict, 'APPROVE_AND_RATCHET');
+    assert.equal(cleanRun.executionStatus, 'ok');
+    assert.deepEqual(cleanRun.verifierModelIds, ['typesafe:jev-1.16.0']);
+    const reqJsonStat = await fs.stat(path.join(path.dirname(cleanRun.verdictPath), 'jev-request.json'));
+    const resJsonStat = await fs.stat(path.join(path.dirname(cleanRun.verdictPath), 'jev-response.json'));
+    assert.ok(reqJsonStat.size > 0 && resJsonStat.size > 0);
+
+    // Case B: High-probability auth bypass hazard -> REQUEST_CHANGES
+    mockAccessProb = 0.93;
+    const blockRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['typesafe:jev-1.16.0'],
+      skipToolchain: true,
+    });
+    assert.equal(blockRun.consensusVerdict, 'REQUEST_CHANGES');
+    assert.ok(blockRun.blockingFindings.length >= 1);
+
+    // Case C: Uncertain band (0.3..0.7) -> ESCALATE
+    mockAccessProb = 0.51;
+    const uncertainRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['typesafe:jev-1.16.0'],
+      skipToolchain: true,
+    });
+    assert.equal(uncertainRun.consensusVerdict, 'ESCALATE');
+
+    // Case D: HTTP 500 -> ESCALATE with runner-error (never treated as "no")
+    mockStatus = 500;
+    const failRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['typesafe:jev-1.16.0'],
+      skipToolchain: true,
+    });
+    assert.equal(failRun.consensusVerdict, 'ESCALATE');
+    assert.equal(failRun.executionStatus, 'runner-error');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    if (prevUrl === undefined) delete process.env['ALCHM_TYPESAFE_API_URL'];
+    else process.env['ALCHM_TYPESAFE_API_URL'] = prevUrl;
+    if (prevTsKey === undefined) delete process.env['TYPESAFE_API_KEY'];
+    else process.env['TYPESAFE_API_KEY'] = prevTsKey;
+    if (prevAnthropicKey === undefined) delete process.env['ANTHROPIC_API_KEY'];
+    else process.env['ANTHROPIC_API_KEY'] = prevAnthropicKey;
+    if (prevOpenAiKey === undefined) delete process.env['OPENAI_API_KEY'];
+    else process.env['OPENAI_API_KEY'] = prevOpenAiKey;
+    if (prevGeminiKey === undefined) delete process.env['GEMINI_API_KEY'];
+    else process.env['GEMINI_API_KEY'] = prevGeminiKey;
+    if (prevGoogleKey === undefined) delete process.env['GOOGLE_API_KEY'];
+    else process.env['GOOGLE_API_KEY'] = prevGoogleKey;
+    if (prevOpenRouterKey === undefined) delete process.env['OPENROUTER_API_KEY'];
+    else process.env['OPENROUTER_API_KEY'] = prevOpenRouterKey;
+    if (prevHome === undefined) delete process.env['HOME'];
+    else process.env['HOME'] = prevHome;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+    await fs.rm(emptyHome, { recursive: true, force: true });
+  }
+});
+
 const failed = results.filter((r) => !r.passed);
 console.log(`\nSummary: ${results.length - failed.length} / ${results.length} passed.\n`);
 process.exit(failed.length === 0 ? 0 : 1);

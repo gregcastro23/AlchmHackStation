@@ -82,6 +82,7 @@ function parseWorkspacesPayload(raw: unknown): {
       providerRaw === 'openai' ||
       providerRaw === 'google' ||
       providerRaw === 'openrouter' ||
+      providerRaw === 'typesafe' ||
       providerRaw === 'codex'
         ? providerRaw
         : 'local';

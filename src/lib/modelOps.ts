@@ -1,4 +1,4 @@
-export type ModelProvider = 'openai' | 'anthropic' | 'google' | 'openrouter' | 'local';
+export type ModelProvider = 'openai' | 'anthropic' | 'google' | 'openrouter' | 'typesafe' | 'local';
 export type LimitAction = 'warn' | 'require_approval' | 'downgrade' | 'hard_stop';
 export type RoutingProfile = 'balanced' | 'quality' | 'economy' | 'local_first';
 export type CircuitState = 'closed' | 'half_open' | 'open';

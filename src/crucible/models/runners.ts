@@ -17,6 +17,10 @@ import {
   sanitizeSecrets,
 } from '../fsWalk';
 import { recordProviderOutcome } from './registry';
+import {
+  buildJevDiffRequest,
+  evaluateJevSystemOneResponse,
+} from './jevQuestions';
 
 export class AdversarialSeparationError extends Error {
   constructor(message: string) {
@@ -328,7 +332,7 @@ export function runHeuristicStaticReview(
     }
     if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
       const code = rawLine.slice(1);
-      if (/\b(?:sk-ant-|sk-proj-|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})/.test(code)) {
+      if (/\b(?:apikey_[A-Za-z0-9_]{20,}|sk-ant-|sk-proj-|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})/.test(code)) {
         findings.push({
           severity: 'critical',
           file: currentFile,
@@ -571,8 +575,58 @@ async function runCliProvider(
 
 function toCircuitProvider(
   provider: DiscoveredModelRunner['provider'],
-): 'anthropic' | 'openai' | 'google' | 'openrouter' | 'local' {
+): 'anthropic' | 'openai' | 'google' | 'openrouter' | 'typesafe' | 'local' {
   return provider === 'codex' ? 'openai' : provider;
+}
+
+async function executeJevVerifierReview(
+  runner: DiscoveredModelRunner,
+  payload: BlindVerifierPayload,
+): Promise<AdversarialReviewResult> {
+  const startedAt = Date.now();
+  if (!payload.gitDiff.trim()) {
+    return {
+      runnerId: runner.id,
+      verdict: 'APPROVE_AND_RATCHET',
+      confidence: 1,
+      axes: {
+        specConformance: 1,
+        securityAndEdgeCases: 1,
+        typeAndBoundarySafety: 1,
+        regressionRisk: 1,
+      },
+      blockingFindings: [],
+      nonBlockingNotes: ['Empty diff — skipped TypeSafe API call.'],
+      durationMs: Date.now() - startedAt,
+      rawSummary: 'Empty diff — no hazards possible.',
+      needsTier2Council: false,
+    };
+  }
+
+  const apiKey = process.env['TYPESAFE_API_KEY'];
+  if (!apiKey) throw new Error('TYPESAFE_API_KEY not set');
+  const endpoint =
+    process.env['ALCHM_TYPESAFE_API_URL'] || 'https://api.typesafe.ai/v1/systemone';
+  const built = buildJevDiffRequest(payload, runner.model);
+
+  const res = await fetch(endpoint, {
+    method: 'POST',
+    headers: {
+      Authorization: `Bearer ${apiKey}`,
+      'Content-Type': 'application/json',
+    },
+    body: JSON.stringify(built.request),
+    signal: AbortSignal.timeout(runner.timeoutMs),
+  });
+  if (!res.ok) throw new Error(`TypeSafe HTTP ${res.status}`);
+  const parsed = parseJsonUnknown(await res.text());
+  const durationMs = Date.now() - startedAt;
+  return evaluateJevSystemOneResponse({
+    built,
+    rawResponse: parsed,
+    runnerId: runner.id,
+    durationMs,
+  });
 }
 
 export async function executeVerifierReview(
@@ -585,6 +639,36 @@ export async function executeVerifierReview(
   }
 
   const startedAt = Date.now();
+  if (runner.provider === 'typesafe') {
+    try {
+      const review = await executeJevVerifierReview(runner, payload);
+      recordProviderOutcome('typesafe', true, review.durationMs);
+      return review;
+    } catch (err) {
+      const durationMs = Date.now() - startedAt;
+      recordProviderOutcome('typesafe', false, durationMs);
+      const msg = sanitizeSecrets(err instanceof Error ? err.message : String(err), 250);
+      return {
+        runnerId: runner.id,
+        verdict: 'ESCALATE',
+        confidence: 0,
+        axes: {
+          specConformance: 0,
+          securityAndEdgeCases: 0,
+          typeAndBoundarySafety: 0,
+          regressionRisk: 0,
+        },
+        blockingFindings: [],
+        nonBlockingNotes: [`Runner ${runner.id} failed (${msg}); fallback review required.`],
+        durationMs,
+        rawSummary: `Execution error: ${msg}`,
+        error: msg,
+        errorKind: classifyRunnerError(msg),
+        needsTier2Council: true,
+      };
+    }
+  }
+
   const prompt = buildReviewPrompt(payload);
   try {
     const raw =

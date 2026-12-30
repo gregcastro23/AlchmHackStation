@@ -288,9 +288,21 @@ export async function runCrossCheck(
   let reviews: AdversarialReviewResult[];
   let planCheck: CrossCheckConsensusArtifact['planCheck'];
   let executionStatus: CrossCheckExecutionStatus;
-  const verifierModelIds = verifiers.map((v) => v.id);
+  const verifierModelIds: string[] = [];
+  const jevRunner =
+    mode === 'review' && !(options.requestedModels && options.requestedModels.length > 0)
+      ? availableRunners.find(
+          (r) =>
+            r.provider === 'typesafe' &&
+            r.available &&
+            r.authenticated &&
+            r.circuitState !== 'open' &&
+            r.id !== builderModelId,
+        )
+      : undefined;
 
   if (mode === 'plan') {
+    verifierModelIds.push(...verifiers.map((v) => v.id));
     executionStatus = verifiers.every((v) => v.kind === 'local') ? 'local-only' : 'ok';
     const drafter =
       availableRunners.find((r) => r.id === builderModelId) ?? verifiers[0];
@@ -321,7 +333,96 @@ export async function runCrossCheck(
         rawSummary: `Plan cross-check finished with ${planCheck.critiqueFindings.length} finding(s).`,
       },
     ];
+  } else if (mode === 'review' && !gatesPassed) {
+    // Deterministic gates already failed — code decides without spending model calls.
+    verifierModelIds.push('local:heuristic-static');
+    executionStatus = 'local-only';
+    reviews = [runHeuristicStaticReview(blindPayload, 'local:heuristic-static')];
+  } else if (jevRunner && (riskAssessment.requiresExternalCouncil || !verifiers.every((v) => v.kind === 'local'))) {
+    // Tier-1 System One cascade: Jev supplies calibrated judgments; code decides whether to escalate.
+    const jevReview = await executeVerifierReview(jevRunner, blindPayload, repoPath);
+    verifierModelIds.push(jevRunner.id);
+    if (!jevReview.error) {
+      if (jevReview.verdict === 'REQUEST_CHANGES' || jevReview.needsTier2Council === false) {
+        reviews = [jevReview];
+        executionStatus = 'ok';
+      } else {
+        const tier2Runners = availableRunners
+          .filter(
+            (r) =>
+              r.available &&
+              r.authenticated &&
+              r.circuitState !== 'open' &&
+              r.kind !== 'local' &&
+              r.provider !== 'typesafe' &&
+              r.id !== builderModelId,
+          )
+          .slice(0, 2);
+        if (tier2Runners.length === 0) {
+          reviews = [jevReview];
+          executionStatus = jevReview.verdict === 'ESCALATE' ? 'no-credentials' : 'ok';
+        } else {
+          const tier2Reviews = await Promise.all(
+            tier2Runners.map((r) => executeVerifierReview(r, blindPayload, repoPath)),
+          );
+          verifierModelIds.push(...tier2Runners.map((r) => r.id));
+          reviews = [jevReview, ...tier2Reviews];
+          const healthyTier2 = tier2Reviews.filter((r) => !r.error);
+          if (healthyTier2.length > 0) {
+            executionStatus = 'ok';
+          } else {
+            const hasAuthErr = tier2Reviews.some(
+              (r) =>
+                r.errorKind === 'auth' ||
+                (r.error ? classifyRunnerError(r.error) === 'auth' : false),
+            );
+            executionStatus = hasAuthErr ? 'auth-error' : 'runner-error';
+          }
+        }
+      }
+    } else {
+      const tier2Runners = availableRunners
+        .filter(
+          (r) =>
+            r.available &&
+            r.authenticated &&
+            r.circuitState !== 'open' &&
+            r.kind !== 'local' &&
+            r.provider !== 'typesafe' &&
+            r.id !== builderModelId,
+        )
+        .slice(0, 2);
+      if (tier2Runners.length > 0) {
+        const tier2Reviews = await Promise.all(
+          tier2Runners.map((r) => executeVerifierReview(r, blindPayload, repoPath)),
+        );
+        verifierModelIds.push(...tier2Runners.map((r) => r.id));
+        reviews = [jevReview, ...tier2Reviews];
+        executionStatus = tier2Reviews.some((r) => !r.error)
+          ? 'ok'
+          : reviews.some((r) => r.errorKind === 'auth')
+            ? 'auth-error'
+            : 'runner-error';
+      } else {
+        const hasAuthErr = jevReview.errorKind === 'auth';
+        executionStatus = hasAuthErr ? 'auth-error' : 'runner-error';
+        const fallback = runHeuristicStaticReview(blindPayload, 'local:heuristic-static');
+        verifierModelIds.push('local:heuristic-static');
+        reviews = [
+          jevReview,
+          {
+            ...fallback,
+            verdict: fallback.verdict === 'REQUEST_CHANGES' ? 'REQUEST_CHANGES' : 'ESCALATE',
+            nonBlockingNotes: [
+              `TypeSafe Jev failed (${executionStatus}); ran local:heuristic-static fallback audit.`,
+              ...fallback.nonBlockingNotes,
+            ],
+          },
+        ];
+      }
+    }
   } else if (escalationNote) {
+    verifierModelIds.push(...verifiers.map((v) => v.id));
     executionStatus = 'no-credentials';
     const base = runHeuristicStaticReview(blindPayload, 'local:heuristic-static');
     reviews = [
@@ -333,6 +434,7 @@ export async function runCrossCheck(
       },
     ];
   } else {
+    verifierModelIds.push(...verifiers.map((v) => v.id));
     const onlyLocal = verifiers.every((v) => v.kind === 'local');
     reviews = await Promise.all(
       verifiers.map((v) => executeVerifierReview(v, blindPayload, repoPath)),
@@ -366,7 +468,24 @@ export async function runCrossCheck(
     }
   }
 
-  const consensus = synthesizeConsensusVerdict(gatesPassed, reviews);
+  // Persist exact Jev request/response artifacts separately and keep verdict.json compact
+  let jevRequestToPersist: unknown = undefined;
+  let jevResponseToPersist: unknown = undefined;
+  const compactReviews: AdversarialReviewResult[] = reviews.map((r) => {
+    if (r.requestPayload !== undefined && jevRequestToPersist === undefined) {
+      jevRequestToPersist = r.requestPayload;
+    }
+    if (r.rawResponsePayload !== undefined && jevResponseToPersist === undefined) {
+      jevResponseToPersist = r.rawResponsePayload;
+    }
+    if (r.requestPayload === undefined && r.rawResponsePayload === undefined) return r;
+    const copy: AdversarialReviewResult = { ...r };
+    delete copy.requestPayload;
+    delete copy.rawResponsePayload;
+    return copy;
+  });
+
+  const consensus = synthesizeConsensusVerdict(gatesPassed, compactReviews);
 
   let ratchetApplied = false;
   if (options.applyRatchet && consensus.verdict === 'APPROVE_AND_RATCHET') {
@@ -406,7 +525,7 @@ export async function runCrossCheck(
     gatesPassed,
     blockingFindings: consensus.blockingFindings,
     nonBlockingNotes: consensus.nonBlockingNotes,
-    reviews,
+    reviews: compactReviews,
     planCheck,
     riskAssessment,
     ratchetApplied,
@@ -415,6 +534,20 @@ export async function runCrossCheck(
   };
 
   await fs.mkdir(runDir, { recursive: true });
+  if (jevRequestToPersist !== undefined) {
+    await fs.writeFile(
+      path.join(runDir, 'jev-request.json'),
+      `${JSON.stringify(jevRequestToPersist, null, 2)}\n`,
+      'utf8',
+    );
+  }
+  if (jevResponseToPersist !== undefined) {
+    await fs.writeFile(
+      path.join(runDir, 'jev-response.json'),
+      `${JSON.stringify(jevResponseToPersist, null, 2)}\n`,
+      'utf8',
+    );
+  }
   await fs.writeFile(verdictPath, `${JSON.stringify(artifact, null, 2)}\n`, 'utf8');
   await fs.writeFile(reportPath, renderReportMarkdown(artifact), 'utf8');
 

@@ -28,7 +28,7 @@ export const DEFAULT_CROSSCHECK_LANE: RouteLanePolicy = {
   id: 'crucible-adversarial-review',
   label: 'Crucible Blind Adversarial Verification',
   primaryAlias: 'claude-cli',
-  fallbackAliases: ['codex-cli', 'gemini-cli', 'anthropic-http', 'openai-http', 'google-http', 'heuristic-static'],
+  fallbackAliases: ['codex-cli', 'gemini-cli', 'typesafe-jev', 'anthropic-http', 'openai-http', 'google-http', 'heuristic-static'],
   maxRunCostUsd: 0.5,
   timeoutMs: 60_000,
   maxRetries: 1,
@@ -100,6 +100,7 @@ export async function discoverModelRunners(): Promise<DiscoveredModelRunner[]> {
   const hasGeminiKey = hasPlausibleApiKey(process.env['GEMINI_API_KEY']);
   const hasGoogleKey = hasPlausibleApiKey(process.env['GOOGLE_API_KEY']);
   const hasOpenRouterKey = hasPlausibleApiKey(process.env['OPENROUTER_API_KEY']);
+  const hasTypeSafeKey = hasPlausibleApiKey(process.env['TYPESAFE_API_KEY']);
 
   const [hasCodexAuthFile, hasGeminiOauthFile] = await Promise.all([
     hasNonEmptyFile(path.join(os.homedir(), '.codex', 'auth.json')),
@@ -212,6 +213,19 @@ export async function discoverModelRunners(): Promise<DiscoveredModelRunner[]> {
       estimatedCostUsdPerRun: 0.05,
       timeoutMs: 45_000,
       circuitState: getProviderCircuitState('openrouter'),
+    },
+    {
+      id: 'typesafe:jev-1.16.0',
+      provider: 'typesafe',
+      model: 'jev-1.16.0',
+      kind: 'http',
+      label: 'TypeSafe System One (Jev 1.16 LTSafe)',
+      available: hasTypeSafeKey,
+      authenticated: hasTypeSafeKey,
+      reason: hasTypeSafeKey ? 'TYPESAFE_API_KEY present (server-side)' : 'TYPESAFE_API_KEY unset',
+      estimatedCostUsdPerRun: 0.0002,
+      timeoutMs: 15_000,
+      circuitState: getProviderCircuitState('typesafe'),
     },
     {
       id: 'local:heuristic-static',

@@ -450,7 +450,7 @@ const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
 
 export function sanitizeSecrets(value: string, maxLength = 4000): string {
   const scrubbed = value
-    .replace(/\b(?:sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|whsec_[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]')
+    .replace(/\b(?:apikey_[A-Za-z0-9_]{20,}|sk-ant-[A-Za-z0-9_-]{8,}|sk-proj-[A-Za-z0-9_-]{8,}|sk-[A-Za-z0-9_-]{12,}|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,}|github_pat_[A-Za-z0-9_]{20,}|whsec_[A-Za-z0-9_-]{12,})\b/g, '[REDACTED]')
     .replace(/\b(?:api[-_]?key|secret|token|bearer|password)\s*[:=]\s*["']?[A-Za-z0-9+/=._-]{8,}["']?/gi, (match) => {
       const sepIdx = match.search(/[:=]/);
       return sepIdx === -1 ? '[REDACTED]' : `${match.slice(0, sepIdx + 1)}[REDACTED]`;

@@ -405,6 +405,7 @@ export type RunnerProvider =
   | 'openai'
   | 'google'
   | 'openrouter'
+  | 'typesafe'
   | 'codex'
   | 'local';
 
@@ -459,6 +460,10 @@ export interface AdversarialReviewResult {
   rawSummary: string;
   error?: string;
   errorKind?: 'auth' | 'execution' | 'parse';
+  needsTier2Council?: boolean;
+  tier1Judgments?: Record<string, number | string>;
+  requestPayload?: unknown;
+  rawResponsePayload?: unknown;
 }
 
 export interface BlindVerifierPayload {

@@ -53,7 +53,7 @@ export const DEFAULT_RISK_POLICY: RiskPolicyConfig = {
     '**/staking*',
   ],
   highRiskDiffPatterns: [
-    '\\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|OPENROUTER_API_KEY|JWT_SECRET|PRIVATE_KEY|SIGNING_KEY)\\b',
+    '\\b(?:ANTHROPIC_API_KEY|OPENAI_API_KEY|GEMINI_API_KEY|OPENROUTER_API_KEY|TYPESAFE_API_KEY|JWT_SECRET|PRIVATE_KEY|SIGNING_KEY)\\b',
     '\\b(?:PermanentDelegate|NonTransferable|TransferHook|findProgramAddress|PDA|SPL_TOKEN_2022)\\b',
     '\\b(?:ALTER\\s+TABLE|DROP\\s+TABLE|CREATE\\s+INDEX|DELETE\\s+FROM|TRUNCATE)\\b',
     '\\b(?:eval\\s*\\(|new\\s+Function\\s*\\(|dangerouslySetInnerHTML)\\b',
