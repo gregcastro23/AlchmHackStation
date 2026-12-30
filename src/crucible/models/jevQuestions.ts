@@ -8,6 +8,7 @@ import type {
 import { getNumber, getString, isRecord } from '../fsWalk';
 
 export const JEV_DEFAULT_MODEL = 'jev-1.16.0';
+export const JEV_MAX_DIFF_CHARS = 72_000;
 export const JEV_YES_THRESHOLD = 0.7;
 export const JEV_NO_THRESHOLD = 0.3;
 export const JEV_BENIGN_SCOPE_MIN_PROB = 0.75;
@@ -55,6 +56,7 @@ export interface BuiltJevDiffRequest {
   changedFiles: string[];
   hazardSpecs: HazardSpec[];
   invariantSpecs: DomainInvariantSpec[];
+  diffTruncated: boolean;
 }
 
 const SKIPPED_NUMERIC_INVARIANTS: ReadonlySet<string> = new Set([
@@ -227,19 +229,23 @@ export function buildJevDiffRequest(
     });
   }
 
+  const diffTruncated =
+    Boolean(payload.gitDiffTruncated) || payload.gitDiff.length > JEV_MAX_DIFF_CHARS;
+
   return {
     request: {
       model,
       state: {
         repo: payload.repoName,
         changed_files: changedFiles,
-        diff_hunks: payload.gitDiff.slice(0, 24_000),
+        diff_hunks: payload.gitDiff.slice(0, JEV_MAX_DIFF_CHARS),
       },
       questions,
     },
     changedFiles,
     hazardSpecs,
     invariantSpecs,
+    diffTruncated,
   };
 }
 
@@ -313,6 +319,7 @@ export function evaluateJevSystemOneResponse(opts: {
   judgments['change_scope'] = scope.choice;
   judgments['fits_standard_scope'] = Number(fitsScope.toFixed(3));
   judgments['security_storage_or_protocol_prob'] = Number(protocolProb.toFixed(3));
+  judgments['diff_truncated'] = opts.built.diffTruncated ? 1 : 0;
 
   if (fitsScope < JEV_YES_THRESHOLD) {
     uncertainJudgments.push(`fits_standard_scope (p=${fitsScope.toFixed(2)})`);
@@ -360,6 +367,14 @@ export function evaluateJevSystemOneResponse(opts: {
       `Jev uncertain band (${JEV_NO_THRESHOLD.toFixed(1)}..${JEV_YES_THRESHOLD.toFixed(1)}): ${uncertainJudgments.join(', ')}. Escalating to Tier-2 council.`,
     );
     rawSummary = `Jev escalated uncertain judgment(s): ${uncertainJudgments.join(', ')}.`;
+  } else if (opts.built.diffTruncated) {
+    verdict = 'ESCALATE';
+    needsTier2Council = true;
+    confidence = 0.5;
+    nonBlockingNotes.push(
+      `Diff exceeded ${JEV_MAX_DIFF_CHARS} chars and was truncated; escalating rather than auto-approving unseen trailing hunks.`,
+    );
+    rawSummary = `Jev cleared visible hunks, but diff truncation requires Tier-2 / human review.`;
   } else if (
     scope.choice === 'security_storage_or_protocol' ||
     protocolProb >= JEV_PROTOCOL_ESCALATION_PROB

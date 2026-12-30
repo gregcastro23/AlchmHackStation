@@ -11,6 +11,7 @@ import {
   getNumber,
   getString,
   getStringArray,
+  isNonProductionPath,
   isRecord,
   parseJsonUnknown,
   runSubprocess,
@@ -83,6 +84,25 @@ export function selectDistinctVerifiers(opts: {
   );
 }
 
+export const MAX_BLIND_DIFF_CHARS = 72_000;
+
+export function prioritizeProductionDiffBlocks(rawDiff: string): string {
+  if (!rawDiff.includes('diff --git ')) return rawDiff;
+  const blocks = rawDiff.split(/(?=^diff --git )/m).filter((b) => b.length > 0);
+  const prodBlocks: string[] = [];
+  const nonProdBlocks: string[] = [];
+  for (const block of blocks) {
+    const fileMatch = /^\+\+\+\s+b\/(.+)$/m.exec(block);
+    const filePath = fileMatch ? fileMatch[1].trim() : '';
+    if (filePath && isNonProductionPath(filePath)) {
+      nonProdBlocks.push(block);
+    } else {
+      prodBlocks.push(block);
+    }
+  }
+  return [...prodBlocks, ...nonProdBlocks].join('');
+}
+
 export function buildBlindVerifierPayload(input: {
   repoName: string;
   baseRef: string;
@@ -93,11 +113,14 @@ export function buildBlindVerifierPayload(input: {
   rawGateOutputs: Array<{ gate: string; exitCode: number; stdout: string; stderr: string }>;
 }): BlindVerifierPayload {
   // Explicitly construct ONLY allowed blind keys — any extra builderNarrative field is dropped.
+  const orderedDiff = prioritizeProductionDiffBlocks(input.gitDiff);
+  const gitDiffTruncated = orderedDiff.trim().length > MAX_BLIND_DIFF_CHARS;
   return {
     repoName: input.repoName,
     baseRef: input.baseRef,
     baseCommit: input.baseCommit,
-    gitDiff: sanitizeSecrets(input.gitDiff, 24_000),
+    gitDiff: sanitizeSecrets(orderedDiff, MAX_BLIND_DIFF_CHARS),
+    gitDiffTruncated,
     touchedFilesContext: input.touchedFilesContext.slice(0, 12).map((item) => ({
       file: item.file,
       snippet: sanitizeSecrets(item.snippet, 3_000),
@@ -332,7 +355,7 @@ export function runHeuristicStaticReview(
     }
     if (rawLine.startsWith('+') && !rawLine.startsWith('+++')) {
       const code = rawLine.slice(1);
-      if (/\b(?:apikey_[A-Za-z0-9_]{20,}|sk-ant-|sk-proj-|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})/.test(code)) {
+      if (/\b(?:apikey_[A-Za-z0-9_]{16,}|sk-ant-|sk-proj-|AIza[0-9A-Za-z_-]{20,}|ghp_[A-Za-z0-9]{20,})/.test(code)) {
         findings.push({
           severity: 'critical',
           file: currentFile,

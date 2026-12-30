@@ -471,6 +471,7 @@ export interface BlindVerifierPayload {
   baseRef: string;
   baseCommit: string;
   gitDiff: string;
+  gitDiffTruncated?: boolean;
   touchedFilesContext: Array<{ file: string; snippet: string }>;
   hardInvariantsXml: string;
   rawGateOutputs: Array<{ gate: string; exitCode: number; stdout: string; stderr: string }>;

@@ -343,10 +343,15 @@ export async function runCrossCheck(
     const jevReview = await executeVerifierReview(jevRunner, blindPayload, repoPath);
     verifierModelIds.push(jevRunner.id);
     if (!jevReview.error) {
-      if (jevReview.verdict === 'REQUEST_CHANGES' || jevReview.needsTier2Council === false) {
+      const staticSignalForcedTier2 = riskAssessment.matchedSignals.length > 0;
+      const requiresTier2 = Boolean(jevReview.needsTier2Council) || staticSignalForcedTier2;
+      if (jevReview.verdict === 'REQUEST_CHANGES' || !requiresTier2) {
         reviews = [jevReview];
         executionStatus = 'ok';
       } else {
+        const tier2Reason = staticSignalForcedTier2
+          ? `Deterministic highRiskDiffPatterns matched (${riskAssessment.matchedSignals.length} signal(s))`
+          : 'Jev requested Tier-2 reasoning witness';
         const tier2Runners = availableRunners
           .filter(
             (r) =>
@@ -359,16 +364,29 @@ export async function runCrossCheck(
           )
           .slice(0, 2);
         if (tier2Runners.length === 0) {
-          reviews = [jevReview];
-          executionStatus = jevReview.verdict === 'ESCALATE' ? 'no-credentials' : 'ok';
+          reviews = [
+            jevReview.verdict === 'APPROVE_AND_RATCHET'
+              ? {
+                  ...jevReview,
+                  verdict: 'ESCALATE',
+                  confidence: 0.5,
+                  nonBlockingNotes: [
+                    ...jevReview.nonBlockingNotes,
+                    `${tier2Reason}, but 0 Tier-2 reasoning models are configured.`,
+                  ],
+                  rawSummary: `${tier2Reason}; escalated (0 Tier-2 reasoning models configured).`,
+                }
+              : jevReview,
+          ];
+          executionStatus = 'no-credentials';
         } else {
           const tier2Reviews = await Promise.all(
             tier2Runners.map((r) => executeVerifierReview(r, blindPayload, repoPath)),
           );
           verifierModelIds.push(...tier2Runners.map((r) => r.id));
-          reviews = [jevReview, ...tier2Reviews];
           const healthyTier2 = tier2Reviews.filter((r) => !r.error);
           if (healthyTier2.length > 0) {
+            reviews = [jevReview, ...tier2Reviews];
             executionStatus = 'ok';
           } else {
             const hasAuthErr = tier2Reviews.some(
@@ -376,6 +394,20 @@ export async function runCrossCheck(
                 r.errorKind === 'auth' ||
                 (r.error ? classifyRunnerError(r.error) === 'auth' : false),
             );
+            const updatedJev: AdversarialReviewResult =
+              jevReview.verdict === 'APPROVE_AND_RATCHET'
+                ? {
+                    ...jevReview,
+                    verdict: 'ESCALATE',
+                    confidence: 0.5,
+                    nonBlockingNotes: [
+                      ...jevReview.nonBlockingNotes,
+                      `${tier2Reason}, and all Tier-2 reasoning models failed.`,
+                    ],
+                    rawSummary: `${tier2Reason}; escalated (all Tier-2 reasoning models failed).`,
+                  }
+                : jevReview;
+            reviews = [updatedJev, ...tier2Reviews];
             executionStatus = hasAuthErr ? 'auth-error' : 'runner-error';
           }
         }
@@ -537,14 +569,14 @@ export async function runCrossCheck(
   if (jevRequestToPersist !== undefined) {
     await fs.writeFile(
       path.join(runDir, 'jev-request.json'),
-      `${JSON.stringify(jevRequestToPersist, null, 2)}\n`,
+      `${sanitizeSecrets(JSON.stringify(jevRequestToPersist, null, 2), 250_000)}\n`,
       'utf8',
     );
   }
   if (jevResponseToPersist !== undefined) {
     await fs.writeFile(
       path.join(runDir, 'jev-response.json'),
-      `${JSON.stringify(jevResponseToPersist, null, 2)}\n`,
+      `${sanitizeSecrets(JSON.stringify(jevResponseToPersist, null, 2), 250_000)}\n`,
       'utf8',
     );
   }

@@ -34,7 +34,9 @@ import {
   assertPayloadIsBlind,
   buildBlindVerifierPayload,
   classifyRunnerError,
+  MAX_BLIND_DIFF_CHARS,
   parseReviewJson,
+  prioritizeProductionDiffBlocks,
   selectDistinctVerifiers,
 } from '../src/crucible/models/runners';
 import { hasPlausibleApiKey } from '../src/crucible/models/registry';
@@ -1702,7 +1704,7 @@ await test('crosscheck validates API keys, unwraps JSON envelopes, and classifie
 
 // 30. .gitignore-aware walkRepoFiles, spaces, unstaged deletions, non-git fallback & v0.1.1 version parity
 await test('walkRepoFiles respects .gitignore, handles unstaged deletions, and falls back outside git', async () => {
-  assert.equal(CRUCIBLE_PUBLIC_VERSION, '0.1.1');
+  assert.equal(CRUCIBLE_PUBLIC_VERSION, '0.1.2');
   const repoRoot = path.resolve(import.meta.dirname, '..');
   const pkgRaw = await fs.readFile(path.join(repoRoot, 'packages', 'crucible', 'package.json'), 'utf8');
   const pkgParsed: unknown = JSON.parse(pkgRaw);
@@ -1804,6 +1806,21 @@ await test('TypeSafe Jev 1.16 cascade handles clean approve, hazard block, uncer
   const scrubbed = sanitizeSecrets('token=apikey_1234567890abcdef_1234567890abcdef1234567890');
   assert.ok(!scrubbed.includes('apikey_1234567890abcdef'));
   assert.ok(scrubbed.includes('[REDACTED]'));
+  const shortScrubbed = sanitizeSecrets('key=apikey_1234567890abcdef');
+  assert.equal(shortScrubbed, 'key=[REDACTED]');
+
+  const reordered = prioritizeProductionDiffBlocks(
+    [
+      'diff --git a/scripts/test_foo.ts b/scripts/test_foo.ts\n--- a/scripts/test_foo.ts\n+++ b/scripts/test_foo.ts\n@@ -1 +1 @@\n+export const t = 1;\n',
+      'diff --git a/src/__tests__/a.test.ts b/src/__tests__/a.test.ts\n--- a/src/__tests__/a.test.ts\n+++ b/src/__tests__/a.test.ts\n@@ -1 +1 @@\n+export const u = 1;\n',
+      'diff --git a/src/auth.ts b/src/auth.ts\n--- a/src/auth.ts\n+++ b/src/auth.ts\n@@ -1 +1 @@\n+export const a = 1;\n',
+    ].join(''),
+  );
+  assert.ok(
+    reordered.indexOf('src/auth.ts') < reordered.indexOf('scripts/test_foo.ts') &&
+      reordered.indexOf('src/auth.ts') < reordered.indexOf('src/__tests__/a.test.ts'),
+    'production diff hunks must precede test/script hunks before truncation',
+  );
 
   const dir = await createTempRepo('jev-cascade');
   const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-jev-cache-'));
@@ -1961,6 +1978,54 @@ await test('TypeSafe Jev 1.16 cascade handles clean approve, hazard block, uncer
     });
     assert.equal(failRun.consensusVerdict, 'ESCALATE');
     assert.equal(failRun.executionStatus, 'runner-error');
+
+    // Case E: Deterministic highRiskDiffPatterns signal forces Tier-2 escalation even on clean Jev judgment
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function compute(x: unknown): number {\n  // touches PermanentDelegate policy\n  return (x as number) + 1;\n}\n',
+      'utf8',
+    );
+    mockStatus = 200;
+    mockAccessProb = 0.02;
+    mockScope = 'runtime_application_logic';
+    mockProtocolProb = 0.02;
+    const signalEscalated = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      skipToolchain: true,
+    });
+    assert.equal(signalEscalated.consensusVerdict, 'ESCALATE');
+    assert.ok(
+      signalEscalated.executionStatus === 'no-credentials' ||
+        signalEscalated.executionStatus === 'auth-error' ||
+        signalEscalated.executionStatus === 'runner-error',
+      `expected escalation status, got ${signalEscalated.executionStatus}`,
+    );
+    assert.ok(
+      signalEscalated.reviews[0]?.nonBlockingNotes.some((n) =>
+        n.includes('Deterministic highRiskDiffPatterns matched'),
+      ),
+      'expected deterministic highRiskDiffPatterns escalation note',
+    );
+
+    // Case F: Truncated >72 KB diff forces ESCALATE rather than auto-approving unseen hunks
+    const bigComment = `// ${'x'.repeat(MAX_BLIND_DIFF_CHARS + 8_000)}\n`;
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      `${bigComment}export function compute(x: unknown): number {\n  return (x as number) + 1;\n}\n`,
+      'utf8',
+    );
+    mockScope = 'docs_or_comments';
+    const truncatedRun = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['typesafe:jev-1.16.0'],
+      skipToolchain: true,
+    });
+    assert.equal(truncatedRun.consensusVerdict, 'ESCALATE');
+    assert.equal(truncatedRun.reviews[0]?.tier1Judgments?.['diff_truncated'], 1);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
