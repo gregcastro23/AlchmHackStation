@@ -11,7 +11,7 @@ import type {
 import { pathExists } from './fsWalk';
 import { computeHealthBreakdown, runLiveScan } from './ratchet';
 
-export const CRUCIBLE_PUBLIC_VERSION = '0.1.2';
+export const CRUCIBLE_PUBLIC_VERSION = '0.2.0';
 
 const CONTEXT_PROMPT_CANDIDATES = [
   'NEXT_SESSION_PROMPT.md',

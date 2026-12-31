@@ -2,17 +2,30 @@ import type {
   AdversarialFinding,
   AdversarialReviewResult,
   BlindVerifierPayload,
+  BriefCandidateCard,
+  BriefCandidateRole,
   CrucibleSeverity,
   HandoffFidelityChoice,
+  RankedBriefCandidate,
   ReviewVerdict,
   SemanticHandoffDefectProbabilities,
   SemanticHandoffVerdict,
 } from '../types';
-import { getNumber, getString, isRecord, sanitizeSecrets } from '../fsWalk';
+import {
+  getNumber,
+  getString,
+  isNonProductionPath,
+  isRecord,
+  sanitizeSecrets,
+} from '../fsWalk';
 
 export const JEV_DEFAULT_MODEL = 'jev-1.16.0';
 export const JEV_MAX_DIFF_CHARS = 72_000;
 export const JEV_HANDOFF_MAX_STATE_CHARS = 58_000;
+export const JEV_BRIEF_MAX_CANDIDATES = 16;
+export const JEV_BRIEF_MAX_STATE_CHARS = 28_000;
+export const JEV_BRIEF_NOISE_PRUNE_THRESHOLD = 0.6;
+export const JEV_BRIEF_SUFFICIENCY_MIN_THRESHOLD = 0.5;
 export const JEV_YES_THRESHOLD = 0.7;
 export const JEV_NO_THRESHOLD = 0.3;
 export const JEV_BENIGN_SCOPE_MIN_PROB = 0.75;
@@ -480,10 +493,13 @@ export interface BuildJevHandoffRequestInput {
   model?: string;
 }
 
+export type DiffTruncationKind = 'none' | 'prod' | 'test';
+
 export interface BuiltJevHandoffRequest {
   request: JevHandoffSystemOneRequest;
   stateChars: number;
   diffTruncated: boolean;
+  truncationKind: DiffTruncationKind;
   totalDiffChars: number;
   includedDiffChars: number;
 }
@@ -585,6 +601,11 @@ export function buildJevHandoffVerifyRequest(
   };
 
   let diffTruncated = Boolean(input.preTruncated) || input.untrackedPreviews.length > 3_000;
+  let truncationKind: DiffTruncationKind = 'none';
+  if (diffTruncated) {
+    const hasProdUntracked = evidence.untracked_source_files.some((p) => !isNonProductionPath(p));
+    truncationKind = hasProdUntracked || evidence.untracked_source_files.length === 0 ? 'prod' : 'test';
+  }
   let includedDiff = '';
 
   const baseSerializedLen = JSON.stringify(baseState).length;
@@ -593,7 +614,10 @@ export function buildJevHandoffVerifyRequest(
     const trimmedLen = Math.max(0, baseState.claims.session_handoff_delta.length - excess);
     baseState.claims.session_handoff_delta =
       baseState.claims.session_handoff_delta.slice(0, trimmedLen);
-    diffTruncated = sanitizedDiff.length > 0;
+    if (sanitizedDiff.length > 0) {
+      diffTruncated = true;
+      truncationKind = 'prod';
+    }
   }
 
   const remainingBudget = JEV_HANDOFF_MAX_STATE_CHARS - JSON.stringify(baseState).length;
@@ -601,9 +625,17 @@ export function buildJevHandoffVerifyRequest(
     const lines = sanitizedDiff.split('\n');
     const packed: string[] = [];
     let encodedLen = 0;
+    let activeFile = '';
+    let cutIndex = lines.length;
 
     for (let i = 0; i < lines.length; i++) {
       const line = lines[i];
+      if (line.startsWith('+++ b/')) {
+        activeFile = line.slice('+++ b/'.length).trim();
+      } else if (line.startsWith('diff --git ')) {
+        const gm = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+        activeFile = gm ? gm[2].trim() : '';
+      }
       const prefix = i === 0 ? '' : '\n';
       const piece = `${prefix}${line}`;
       const pieceEncodedLen = JSON.stringify(piece).length - 2;
@@ -612,13 +644,38 @@ export function buildJevHandoffVerifyRequest(
         encodedLen += pieceEncodedLen;
       } else {
         diffTruncated = true;
+        cutIndex = i;
         break;
+      }
+    }
+
+    if (cutIndex < lines.length) {
+      let currentFile = activeFile;
+      let hitProd = false;
+      for (let j = cutIndex; j < lines.length; j++) {
+        const line = lines[j];
+        if (line.startsWith('+++ b/')) {
+          currentFile = line.slice('+++ b/'.length).trim();
+        } else if (line.startsWith('diff --git ')) {
+          const gm = /^diff --git a\/(.+?) b\/(.+)$/.exec(line);
+          currentFile = gm ? gm[2].trim() : '';
+        }
+        if (!currentFile || !isNonProductionPath(currentFile)) {
+          hitProd = true;
+          break;
+        }
+      }
+      if (hitProd) {
+        truncationKind = 'prod';
+      } else if (truncationKind === 'none') {
+        truncationKind = 'test';
       }
     }
 
     includedDiff = packed.join('\n');
   } else if (sanitizedDiff.length > 0) {
     diffTruncated = true;
+    truncationKind = 'prod';
   }
 
   const state: JevHandoffSystemOneRequest['state'] = {
@@ -690,6 +747,7 @@ export function buildJevHandoffVerifyRequest(
     request: { model, state, questions },
     stateChars,
     diffTruncated,
+    truncationKind,
     totalDiffChars,
     includedDiffChars: includedDiff.length,
   };
@@ -778,7 +836,11 @@ export function evaluateJevHandoffVerifyResponse(opts: {
     uncertainTags.push(`safe_for_blind_pickup=${safeForBlindPickup.toFixed(2)}`);
   }
   if (opts.built.diffTruncated) {
-    uncertainTags.push(`diff_truncated(${opts.built.includedDiffChars}/${opts.built.totalDiffChars})`);
+    const label =
+      opts.built.truncationKind === 'test' ? 'test_diff_truncated' : 'prod_diff_truncated';
+    uncertainTags.push(
+      `${label}(${opts.built.includedDiffChars}/${opts.built.totalDiffChars})`,
+    );
   }
 
   let verdict: SemanticHandoffVerdict;
@@ -804,5 +866,332 @@ export function evaluateJevHandoffVerifyResponse(opts: {
     handoffFidelityProbabilities,
     safeForBlindPickup,
     summary,
+  };
+}
+
+// ---- Direction 2: Semantic Context Ranking (`alchm brief --semantic`) ----
+
+interface SanitizedBriefCandidateState {
+  path: string;
+  line_count: number;
+  file_class: 'production' | 'test_or_script' | 'config_or_doc';
+  deterministic_score: number;
+  recall_signals: string[];
+  exports: string[];
+  direct_imports: string[];
+  direct_callers: string[];
+  header_summary: string;
+  dirty_diff_preview: string;
+}
+
+export interface JevBriefSystemOneRequest {
+  model: string;
+  state: {
+    repo: string;
+    branch: string;
+    task_intent: string;
+    active_invariants: string[];
+    candidates: Record<string, SanitizedBriefCandidateState>;
+  };
+  questions: Record<string, JevQuestion>;
+}
+
+export interface BuildJevBriefRequestInput {
+  repo: string;
+  branch: string;
+  taskIntent: string;
+  activeInvariants: string[];
+  candidates: BriefCandidateCard[];
+  model?: string;
+}
+
+export interface BuiltJevBriefRequest {
+  request: JevBriefSystemOneRequest;
+  cards: BriefCandidateCard[];
+  stateChars: number;
+}
+
+export interface EvaluatedJevBriefRanking {
+  contextSufficientForSafeStart: number;
+  contextGap: boolean;
+  contextGapReasons: string[];
+  editTargets: RankedBriefCandidate[];
+  contractsAndInvariants: RankedBriefCandidate[];
+  verificationTargets: RankedBriefCandidate[];
+  prunedNoise: RankedBriefCandidate[];
+  survivingCount: number;
+  prunedCount: number;
+}
+
+const BRIEF_ROLE_CRITERIA: Record<BriefCandidateRole, string> = {
+  primary_edit_target:
+    'Executable implementation, UI component, CLI command, or configuration file whose source code likely needs direct edits to fulfill `task_intent`.',
+  load_bearing_contract_or_caller:
+    'Shared type definition, interface, schema, risk/security policy module, or direct caller/callee that constrains edits for `task_intent` and should be read before editing.',
+  verification_or_test_harness:
+    'Automated test suite, control-witness harness, or verification script used to test and validate changes for `task_intent`.',
+  noise_or_tangential:
+    'Documentation prose, historical notes, unrelated subsystem, or file that merely shares surface keywords or directory proximity without affecting implementation or verification of `task_intent`.',
+};
+
+function sanitizeCardState(card: BriefCandidateCard): SanitizedBriefCandidateState {
+  return {
+    path: sanitizeText(card.path, 220),
+    line_count: card.lineCount,
+    file_class: card.fileClass,
+    deterministic_score: card.deterministicScore,
+    recall_signals: card.recallSignals.slice(0, 8).map((s) => sanitizeText(s, 96)),
+    exports: card.exportedSymbols.slice(0, 20).map((s) => sanitizeText(s, 96)),
+    direct_imports: card.directImports.slice(0, 10).map((s) => sanitizeText(s, 140)),
+    direct_callers: card.directCallers.slice(0, 10).map((s) => sanitizeText(s, 140)),
+    header_summary: sanitizeText(card.headerSummary, 240),
+    dirty_diff_preview: sanitizeText(card.diffPreview, 320),
+  };
+}
+
+function toBriefCandidateRole(raw: string): BriefCandidateRole {
+  if (
+    raw === 'primary_edit_target' ||
+    raw === 'load_bearing_contract_or_caller' ||
+    raw === 'verification_or_test_harness' ||
+    raw === 'noise_or_tangential'
+  ) {
+    return raw;
+  }
+  throw new Error(
+    `Malformed TypeSafe System One response: unexpected brief role choice "${raw}"`,
+  );
+}
+
+export function buildJevBriefRankingRequest(
+  input: BuildJevBriefRequestInput,
+): BuiltJevBriefRequest {
+  const model = input.model ?? JEV_DEFAULT_MODEL;
+  const repo = sanitizeText(input.repo, 120);
+  const branch = sanitizeText(input.branch, 120);
+  const taskIntent = sanitizeText(input.taskIntent, 900);
+  const activeInvariants = input.activeInvariants
+    .slice(0, 8)
+    .map((inv) => sanitizeText(inv, 240));
+
+  const packedCards = input.candidates.slice(0, JEV_BRIEF_MAX_CANDIDATES);
+  const candidatesMap: Record<string, SanitizedBriefCandidateState> = {};
+  for (const card of packedCards) {
+    candidatesMap[card.id] = sanitizeCardState(card);
+  }
+
+  const measureState = (): number =>
+    JSON.stringify({
+      repo,
+      branch,
+      task_intent: taskIntent,
+      active_invariants: activeInvariants,
+      candidates: candidatesMap,
+    }).length;
+
+  // Trim optional preview/summary fields first before dropping trailing candidates.
+  if (measureState() > JEV_BRIEF_MAX_STATE_CHARS) {
+    for (const card of packedCards) {
+      candidatesMap[card.id].dirty_diff_preview =
+        candidatesMap[card.id].dirty_diff_preview.slice(0, 120);
+      candidatesMap[card.id].header_summary =
+        candidatesMap[card.id].header_summary.slice(0, 100);
+    }
+  }
+  if (measureState() > JEV_BRIEF_MAX_STATE_CHARS) {
+    for (const card of packedCards) {
+      candidatesMap[card.id].dirty_diff_preview = '';
+      candidatesMap[card.id].header_summary = '';
+      candidatesMap[card.id].exports = candidatesMap[card.id].exports.slice(0, 10);
+      candidatesMap[card.id].direct_imports = candidatesMap[card.id].direct_imports.slice(0, 5);
+      candidatesMap[card.id].direct_callers = candidatesMap[card.id].direct_callers.slice(0, 5);
+    }
+  }
+  while (packedCards.length > 1 && measureState() > JEV_BRIEF_MAX_STATE_CHARS) {
+    const dropped = packedCards.pop();
+    if (dropped) {
+      delete candidatesMap[dropped.id];
+    }
+  }
+
+  const state: JevBriefSystemOneRequest['state'] = {
+    repo,
+    branch,
+    task_intent: taskIntent,
+    active_invariants: activeInvariants,
+    candidates: candidatesMap,
+  };
+  const stateChars = JSON.stringify(state).length;
+
+  const questions: Record<string, JevQuestion> = {
+    context_sufficient_for_safe_start: {
+      type: 'noul',
+      instructions:
+        'Do the relevant implementation, contract, and test files present in `candidates` provide enough codebase entrypoints and type contracts to begin implementing `task_intent` without guessing missing subsystems?',
+      criteria: {
+        true: 'At least one concrete implementation target or governing contract in `candidates` directly addresses the subsystem named in `task_intent`.',
+        false:
+          'None of the files in `candidates` implement the subsystem requested in `task_intent`, or `candidates` only contain unrelated modules and tangential keyword matches.',
+      },
+    },
+  };
+
+  for (const card of packedCards) {
+    const safePath = sanitizeText(card.path, 220);
+    questions[`role_${card.id}`] = {
+      type: 'choice',
+      instructions: `What role does candidate file \`candidates.${card.id}\` (${safePath}) play in implementing and verifying \`task_intent\`?`,
+      criteria: BRIEF_ROLE_CRITERIA,
+    };
+  }
+
+  return {
+    request: { model, state, questions },
+    cards: packedCards,
+    stateChars,
+  };
+}
+
+function compareRankedCandidates(a: RankedBriefCandidate, b: RankedBriefCandidate): number {
+  if (b.utilityScore !== a.utilityScore) return b.utilityScore - a.utilityScore;
+  if (b.deterministicScore !== a.deterministicScore) {
+    return b.deterministicScore - a.deterministicScore;
+  }
+  return a.path.localeCompare(b.path);
+}
+
+export function evaluateJevBriefRankingResponse(opts: {
+  built: BuiltJevBriefRequest;
+  rawResponse: unknown;
+}): EvaluatedJevBriefRanking {
+  if (!isRecord(opts.rawResponse) || !isRecord(opts.rawResponse['answers'])) {
+    throw new Error('Malformed TypeSafe System One response: missing answers object');
+  }
+  const answers = opts.rawResponse['answers'];
+
+  const contextSufficient = Number(
+    readRequiredNoul(answers, 'context_sufficient_for_safe_start').toFixed(3),
+  );
+
+  const editTargets: RankedBriefCandidate[] = [];
+  const contractsAndInvariants: RankedBriefCandidate[] = [];
+  const verificationTargets: RankedBriefCandidate[] = [];
+  const prunedNoise: RankedBriefCandidate[] = [];
+
+  for (const card of opts.built.cards) {
+    const ans = readRequiredChoice(answers, `role_${card.id}`);
+    // Validate choice key shape strictly against allowed role enum
+    toBriefCandidateRole(ans.choice);
+
+    const pEdit = Number((getNumber(ans.probabilities, 'primary_edit_target') ?? 0).toFixed(3));
+    const pContract = Number(
+      (getNumber(ans.probabilities, 'load_bearing_contract_or_caller') ?? 0).toFixed(3),
+    );
+    const pTest = Number(
+      (getNumber(ans.probabilities, 'verification_or_test_harness') ?? 0).toFixed(3),
+    );
+    const pNoise = Number((getNumber(ans.probabilities, 'noise_or_tangential') ?? 0).toFixed(3));
+
+    const probabilities: Record<BriefCandidateRole, number> = {
+      primary_edit_target: pEdit,
+      load_bearing_contract_or_caller: pContract,
+      verification_or_test_harness: pTest,
+      noise_or_tangential: pNoise,
+    };
+
+    const utilityScore = Number((1.0 * pEdit + 0.85 * pContract + 0.65 * pTest).toFixed(3));
+
+    let dominantNonNoise: BriefCandidateRole = 'primary_edit_target';
+    let bestNonNoiseProb = pEdit;
+    if (pContract > bestNonNoiseProb) {
+      dominantNonNoise = 'load_bearing_contract_or_caller';
+      bestNonNoiseProb = pContract;
+    }
+    if (pTest > bestNonNoiseProb) {
+      dominantNonNoise = 'verification_or_test_harness';
+    }
+
+    if (pNoise >= JEV_BRIEF_NOISE_PRUNE_THRESHOLD) {
+      prunedNoise.push({
+        id: card.id,
+        path: card.path,
+        bucket: 'pruned_noise',
+        dominantRole: 'noise_or_tangential',
+        utilityScore,
+        deterministicScore: card.deterministicScore,
+        probabilities,
+        recallSignals: card.recallSignals,
+        exportedSymbols: card.exportedSymbols,
+      });
+    } else if (dominantNonNoise === 'primary_edit_target') {
+      editTargets.push({
+        id: card.id,
+        path: card.path,
+        bucket: 'edit_targets',
+        dominantRole: 'primary_edit_target',
+        utilityScore,
+        deterministicScore: card.deterministicScore,
+        probabilities,
+        recallSignals: card.recallSignals,
+        exportedSymbols: card.exportedSymbols,
+      });
+    } else if (dominantNonNoise === 'load_bearing_contract_or_caller') {
+      contractsAndInvariants.push({
+        id: card.id,
+        path: card.path,
+        bucket: 'contracts_and_invariants',
+        dominantRole: 'load_bearing_contract_or_caller',
+        utilityScore,
+        deterministicScore: card.deterministicScore,
+        probabilities,
+        recallSignals: card.recallSignals,
+        exportedSymbols: card.exportedSymbols,
+      });
+    } else {
+      verificationTargets.push({
+        id: card.id,
+        path: card.path,
+        bucket: 'verification_targets',
+        dominantRole: 'verification_or_test_harness',
+        utilityScore,
+        deterministicScore: card.deterministicScore,
+        probabilities,
+        recallSignals: card.recallSignals,
+        exportedSymbols: card.exportedSymbols,
+      });
+    }
+  }
+
+  editTargets.sort(compareRankedCandidates);
+  contractsAndInvariants.sort(compareRankedCandidates);
+  verificationTargets.sort(compareRankedCandidates);
+  prunedNoise.sort((a, b) => {
+    const pDiff = b.probabilities.noise_or_tangential - a.probabilities.noise_or_tangential;
+    return pDiff !== 0 ? pDiff : a.path.localeCompare(b.path);
+  });
+
+  const contextGapReasons: string[] = [];
+  if (contextSufficient < JEV_BRIEF_SUFFICIENCY_MIN_THRESHOLD) {
+    contextGapReasons.push(
+      `context_sufficient_for_safe_start=${contextSufficient.toFixed(2)} < ${JEV_BRIEF_SUFFICIENCY_MIN_THRESHOLD.toFixed(2)}`,
+    );
+  }
+  if (editTargets.length === 0 && contractsAndInvariants.length === 0) {
+    contextGapReasons.push('0 non-noise edit target or contract candidates survived pruning');
+  }
+
+  const survivingCount =
+    editTargets.length + contractsAndInvariants.length + verificationTargets.length;
+
+  return {
+    contextSufficientForSafeStart: contextSufficient,
+    contextGap: contextGapReasons.length > 0,
+    contextGapReasons,
+    editTargets,
+    contractsAndInvariants,
+    verificationTargets,
+    prunedNoise,
+    survivingCount,
+    prunedCount: prunedNoise.length,
   };
 }

@@ -26,7 +26,7 @@ import { runCrossCheck } from '../../crucible/crosscheck';
 import { discoverModelRunners } from '../../crucible/models/registry';
 import { runCrucibleCheck } from '../../crucible/check';
 import { runCrucibleSeal } from '../../crucible/seal';
-import { compileTaskBrief } from '../../crucible/brief';
+import { compileSemanticTaskBrief, compileTaskBrief } from '../../crucible/brief';
 import {
   renderColdStartDiagnostic,
   runColdStartDiagnostic,
@@ -98,7 +98,7 @@ ${c.bold('Usage:')} alchm crucible <subcommand> [options]
   ${c.azure('verify')}        Verify SHA-256 seal, witnesses, diff-guard, ratchet, and handoff drift
   ${c.gold('ratchet')}       Lock monotonic debt improvements into .alchm/baselines/crucible-baseline.json
   ${c.violet('handoff')}       [compile|verify] [--semantic] Compile or verify XML NEXT_SESSION_PROMPT.md
-  ${c.azure('brief')}         [--task <ID> | --fix boundaries|dead|types|hygiene] Compact <1,200-token brief
+  ${c.azure('brief')}         [--semantic] [--task "<intent>"] [--fix ...] Compact <1,200-token brief
   ${c.emerald('worktree')}      [create|remove|list] Manage isolated ~/alchm-work/ git worktrees
   ${c.azure('hooks')}         [install|status|print] Install pre-push hook with $HOME/.bun/bin PATH
   ${c.amber('crosscheck')}    [--mode review|plan] [--models a,b] [--apply-ratchet] Blind adversarial review
@@ -723,7 +723,10 @@ ${c.bold('Options:')}
   }
 
   if (sub === 'brief') {
-    const taskId = getFlagValue(args, '--task');
+    const semantic = hasFlag(args, '--semantic');
+    const taskFlag = getFlagValue(args, '--task');
+    const positionalTask = args[0] && !args[0].startsWith('-') ? args[0] : undefined;
+    const taskId = taskFlag;
     const fixRaw = getFlagValue(args, '--fix')?.toLowerCase();
     const fixTopic: 'boundaries' | 'dead' | 'types' | 'hygiene' | undefined =
       fixRaw === 'boundaries' || fixRaw === 'dead' || fixRaw === 'types' || fixRaw === 'hygiene'
@@ -731,6 +734,49 @@ ${c.bold('Options:')}
         : undefined;
     const maxTokensRaw = getFlagValue(args, '--max-tokens');
     const maxTokens = maxTokensRaw ? Number.parseInt(maxTokensRaw, 10) : undefined;
+
+    if (semantic) {
+      const result = await compileSemanticTaskBrief(repoPath, {
+        taskQuery: taskFlag ?? positionalTask,
+        maxTokens: Number.isFinite(maxTokens) ? maxTokens : undefined,
+      });
+      const sem = result.semantic;
+      if (isJson) {
+        console.log(JSON.stringify(result, null, 2));
+        process.exit(sem?.passed ? 0 : 1);
+      }
+      if (!sem?.passed) {
+        if (isAgent) {
+          console.log(
+            `FAIL brief=semantic status=${sem?.executionStatus ?? 'runner-error'} err="${sem?.error ?? 'unknown'}" ${sem?.durationMs ?? 0}ms`,
+          );
+        } else {
+          printBox('Semantic Context Ranking (Failed Closed)', [
+            `Status: ${sem?.executionStatus ?? 'runner-error'}`,
+            `Error:  ${sem?.error ?? 'Semantic brief ranking unavailable'}`,
+          ]);
+        }
+        process.exit(1);
+      }
+      if (isAgent) {
+        console.log(
+          `PASS brief=semantic edit=${sem.editTargets.length} contract=${sem.contractsAndInvariants.length} verify=${sem.verificationTargets.length} pruned=${sem.prunedCount} sufficient=${sem.contextSufficientForSafeStart?.toFixed(2) ?? 'n/a'} gap=${sem.contextGap ? 'true' : 'false'} ${sem.durationMs}ms`,
+        );
+        if (sem.contextGap) {
+          console.log(`  - [CONTEXT_GAP] ${sem.contextGapReasons.join('; ')}`);
+        }
+        return;
+      }
+      printBox('Semantic Context Ranking (Jev 1.16)', [
+        `Intent:    ${sem.taskIntentSource} (${sem.shortlistedCount} shortlisted, ${sem.stateChars} chars, ${sem.durationMs}ms)`,
+        `Buckets:   edit=${sem.editTargets.length} | contract=${sem.contractsAndInvariants.length} | verify=${sem.verificationTargets.length} | pruned=${sem.prunedCount}`,
+        `Adequacy:  sufficient=${sem.contextSufficientForSafeStart?.toFixed(2) ?? 'n/a'}${sem.contextGap ? ' (CONTEXT GAP)' : ''}`,
+        `Artifact:  ${sem.runDir ?? 'none'}`,
+      ]);
+      console.log(result.xml);
+      return;
+    }
+
     const result = await compileTaskBrief(repoPath, {
       taskId,
       fixTopic,

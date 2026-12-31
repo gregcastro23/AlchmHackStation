@@ -1,8 +1,8 @@
-<session_handoff version="2.5.0" date="2026-12-31" engine="alchm-crucible">
+<session_handoff version="2.6.0" date="2026-12-31" engine="alchm-crucible">
 
   <metadata>
     <repository>AlchmHackStation</repository>
-    <base_branch commit="e02da0b92b6f6e403feed0fc9e5464c5bf2e20e2">main</base_branch>
+    <base_branch commit="8c1f6e567d159327e17232aff0f7d9d91ee77a03">main</base_branch>
     <baseline_seal sha256="8cb39f844af6d3c19d580497ccde3b10241d9e74c953af3ffb955bd9793f6651" health="66" />
     <hardware_profile>Apple Silicon / 16 GB Unified Memory</hardware_profile>
     <runtime_policy>Bun-strict (bun run ..., bunx ..., bun --bun run dev). Never invoke npm or npx. Ports monitored: 3000 5173 5175 8080 8899.</runtime_policy>
@@ -26,14 +26,7 @@
   </hard_invariants>
 
   <completed_state do_not_reaudit="true">
-    <cold_archive path=".alchm/history/completed-tracks.xml" track_count="2" sha256="52bcee90952cde311d324e8527add7abd6b2c4af93d8c3222d97736f6c6b9e28" />
-    <track id="phase-3" name="Phase 3: Push-Button Token-2022 Pipeline &amp; Canonical Coins">
-      <item>All elemental coins aligned with canonical protocol coins: **Spirit**, **Essence**, **Matter**, and **Substance** (4 decimals).</item>
-      <item>Pinned Devnet PDAs audited and operator ATAs initialized live on Solana Devnet (`3saLippxRYLsyEHHyxHiCcU4Q9exNWadbxwYZyM5uNdr6dQSJddQNyd8nGpzyF4C7rZXB2cP4dm8y5UAhUZ5siQz`).</item>
-      <item>Interactive Deploy Token-2022 modal in [src/components/Token2022CommandCenter.tsx](src/components/Token2022CommandCenter.tsx).</item>
-      <item>Pre-flight Arweave validator [src/lib/arweaveValidator.ts](src/lib/arweaveValidator.ts) with SHA-256 integrity verification.</item>
-      <item>Derived `ExtraAccountMetaList` PDA with 44-character hook address `Hook1gNisFeeResoLver111111111111111111111111`.</item>
-    </track>
+    <cold_archive path=".alchm/history/completed-tracks.xml" track_count="3" sha256="6d5878da132fe8dc016a5c139db5314b3136c77f9f5f3625bc2167075d9441e0" />
     <track id="phase-3.5" name="Phase 3.5: Bespoke AMM Routing, Mathematical Scaling &amp; Visualizations">
       <item>**Bespoke Zero-Escrow AMM**: [scripts/test_amm_bespoke_swap.ts](scripts/test_amm_bespoke_swap.ts) routes non-transferable/soulbound assets via `PermanentDelegate` burn-and-mint.</item>
       <item>**Lossless $10^4$ Scaling**: [scripts/test_lossless_scaling.ts](scripts/test_lossless_scaling.ts) validates constant-product invariant monotonicity across 10,000 Monte Carlo swaps.</item>
@@ -50,6 +43,14 @@
       <item>Wired --semantic on `alchm handoff verify` in src/cli/commands/crucible.ts with updated help text, compact --agent single-line output, and printBox semantic summary rows.</item>
       <item>Added Offline Test #32 in scripts/test_crucible_engine.ts covering PASS + redaction/artifacts + CLI exit 0, overclaim FAIL + exit 1, undisclosed scope drift FAIL, uncertain-band ESCALATE, &gt;58k-char space-separated diff truncation ESCALATE, HTTP 500 fail-closed, HTTP 200 malformed payload fail-closed, missing key fail-closed, unignored .alchm/runs/** exclusion, multi-step working_tree_vs_HEAD~1 and HEAD~2..HEAD diff widening, and tampered baseline_seal deterministic short-circuit (0 HTTP hits).</item>
       <item>Verified locally: bun run build:crucible-pkg (376 KB Node 22+ &amp; Bun clean), bun run test:crucible (32/32 passed), bun run lint (0 errors, 67 baseline warnings), bun run build (tsc -b &amp;&amp; vite build succeeded in 353ms), and alchm check --agent (PASS health=67 seal=8cb39f84 diff=0 warn=67(0 new)).</item>
+    </track>
+    <track id="crucible-v0.2.0-semantic-brief" name="Direction 2: Semantic Context Ranking &amp; @alchm/crucible v0.2.0">
+      <item>Added BriefCandidateRole, SemanticBriefBucket, SemanticBriefExecutionStatus, BriefTaskIntentSource, BriefCandidateCard, RankedBriefCandidate, SemanticBriefRankingArtifact, and optional TaskBriefResult.semantic in src/crucible/types.ts.</item>
+      <item>Updated src/crucible/models/jevQuestions.ts with DiffTruncationKind (prod_diff_truncated vs test_diff_truncated) on handoff verify, plus buildJevBriefRankingRequest() (16 named state.candidates.c01..c16 structural cards + 17 parallel questions capped at 28,000 chars) and evaluateJevBriefRankingResponse() (utility=1.00*p_edit+0.85*p_contract+0.65*p_test, p_noise&gt;=0.60 pruning, dual contextGap guard).</item>
+      <item>Implemented compileSemanticTaskBrief() in src/crucible/brief.ts with explicit --task/positional query or NEXT_SESSION_PROMPT.md/working-tree fallback, .alchm/**/lockfile/dist exclusion, AST export &amp; relative/@/ import extraction, 1-hop import/caller/test expansion, sanitized jev-request.json/jev-response.json/ranking.json artifacts, &lt;task_brief mode=semantic&gt; XML omitting pruned noise, and fail-closed error handling.</item>
+      <item>Wired --semantic on `alchm brief` in src/cli/commands/crucible.ts with updated help text, compact --agent output, and box summary.</item>
+      <item>Added Offline Test #33 (and prod/test truncation assertions in Test #32) in scripts/test_crucible_engine.ts covering keyword-trap pruning, 1-hop contract elevation, XML/hotspot noise omission, secret scrubbing, --task override &amp; handoff_objective fallback, contextGap, HTTP 500/malformed/missing-key/no-intent fail-closed, and .alchm/runs/** exclusion.</item>
+      <item>Bumped @alchm/crucible to 0.2.0 in packages/crucible/package.json and src/crucible/diagnose.ts, updated packages/crucible/README.md with TYPESAFE_API_KEY and all 3 Tier-1 semantic commands, and verified 33/33 tests, 0 ESLint errors (67 baseline warnings), clean Vite/package builds, and alchm check --agent PASS.</item>
     </track>
   </completed_state>
 

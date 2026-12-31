@@ -590,6 +590,79 @@ export interface DiffRiskAssessment {
   reasons: string[];
 }
 
+export type BriefCandidateRole =
+  | 'primary_edit_target'
+  | 'load_bearing_contract_or_caller'
+  | 'verification_or_test_harness'
+  | 'noise_or_tangential';
+
+export type SemanticBriefBucket =
+  | 'edit_targets'
+  | 'contracts_and_invariants'
+  | 'verification_targets'
+  | 'pruned_noise';
+
+export type SemanticBriefExecutionStatus =
+  | 'ok'
+  | 'no-task-intent'
+  | 'no-candidates'
+  | 'no-credentials'
+  | 'auth-error'
+  | 'runner-error';
+
+export type BriefTaskIntentSource =
+  | 'explicit_flag'
+  | 'handoff_objective'
+  | 'working_tree';
+
+export interface BriefCandidateCard {
+  id: string;
+  path: string;
+  lineCount: number;
+  fileClass: 'production' | 'test_or_script' | 'config_or_doc';
+  deterministicScore: number;
+  recallSignals: string[];
+  exportedSymbols: string[];
+  directImports: string[];
+  directCallers: string[];
+  headerSummary: string;
+  diffPreview: string;
+}
+
+export interface RankedBriefCandidate {
+  id: string;
+  path: string;
+  bucket: SemanticBriefBucket;
+  dominantRole: BriefCandidateRole;
+  utilityScore: number;
+  deterministicScore: number;
+  probabilities: Record<BriefCandidateRole, number>;
+  recallSignals: string[];
+  exportedSymbols: string[];
+}
+
+export interface SemanticBriefRankingArtifact {
+  passed: boolean;
+  executionStatus: SemanticBriefExecutionStatus;
+  model: string;
+  durationMs: number;
+  taskIntent: string;
+  taskIntentSource: BriefTaskIntentSource;
+  stateChars: number;
+  shortlistedCount: number;
+  survivingCount: number;
+  prunedCount: number;
+  contextSufficientForSafeStart: number | null;
+  contextGap: boolean;
+  contextGapReasons: string[];
+  editTargets: RankedBriefCandidate[];
+  contractsAndInvariants: RankedBriefCandidate[];
+  verificationTargets: RankedBriefCandidate[];
+  prunedNoise: RankedBriefCandidate[];
+  runDir: string | null;
+  error?: string;
+}
+
 export interface TaskBriefResult {
   taskId: string | null;
   objectiveName: string | null;
@@ -597,6 +670,7 @@ export interface TaskBriefResult {
   maxTokens: number;
   hotspotFiles: string[];
   xml: string;
+  semantic?: SemanticBriefRankingArtifact;
 }
 
 // ---- Crucible v1.1: Tree-Hash Receipts, Agent Output, Check & Seal ----

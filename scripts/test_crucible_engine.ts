@@ -12,7 +12,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { inspectCodebase } from '../src/crucible/intake';
-import { runSubprocess, sanitizeSecrets, walkRepoFiles } from '../src/crucible/fsWalk';
+import { isRecord, parseJsonUnknown, runSubprocess, sanitizeSecrets, walkRepoFiles } from '../src/crucible/fsWalk';
 import { scanSourceAssertions } from '../src/crucible/scanners/assertionsScanner';
 import { scanSourceWireBoundaries } from '../src/crucible/scanners/wireBoundaryScanner';
 import { scanDeadModules } from '../src/crucible/scanners/deadModuleScanner';
@@ -52,7 +52,7 @@ import {
 } from '../src/crucible/receipt';
 import { runCrucibleCheck } from '../src/crucible/check';
 import { runCrucibleSeal } from '../src/crucible/seal';
-import { compileTaskBrief } from '../src/crucible/brief';
+import { compileSemanticTaskBrief, compileTaskBrief } from '../src/crucible/brief';
 import { evaluateDiffRisk } from '../src/crucible/riskPolicy';
 import {
   prepareIsolatedWorktree,
@@ -1710,7 +1710,7 @@ await test('crosscheck validates API keys, unwraps JSON envelopes, and classifie
 
 // 30. .gitignore-aware walkRepoFiles, spaces, unstaged deletions, non-git fallback & v0.1.1 version parity
 await test('walkRepoFiles respects .gitignore, handles unstaged deletions, and falls back outside git', async () => {
-  assert.equal(CRUCIBLE_PUBLIC_VERSION, '0.1.2');
+  assert.equal(CRUCIBLE_PUBLIC_VERSION, '0.2.0');
   const repoRoot = path.resolve(import.meta.dirname, '..');
   const pkgRaw = await fs.readFile(path.join(repoRoot, 'packages', 'crucible', 'package.json'), 'utf8');
   const pkgParsed: unknown = JSON.parse(pkgRaw);
@@ -2251,7 +2251,38 @@ await test('Semantic handoff verification handles PASS, FAIL, ESCALATE, truncati
       untrackedPreviews: '',
     });
     assert.equal(builtHuge.diffTruncated, true, 'builtHuge should truncate');
+    assert.equal(builtHuge.truncationKind, 'prod');
     assert.ok(builtHuge.stateChars <= JEV_HANDOFF_MAX_STATE_CHARS);
+
+    const builtTestTrunc = buildJevHandoffVerifyRequest({
+      claims: {
+        handoff_version: '1.0.0',
+        handoff_date: '2026-12-30',
+        latest_completed_track: null,
+        prior_inline_tracks: [],
+        hard_invariants: [],
+        open_backlog_objectives: [],
+        verification_gates: [],
+        session_handoff_delta: '',
+      },
+      evidence: {
+        repo: 'demo',
+        branch: 'main',
+        head_sha: 'abc',
+        diff_scope: 'HEAD~1..HEAD',
+        changed_files: ['scripts/test_huge.ts'],
+        dirty_tracked_files: [],
+        untracked_source_files: [],
+        recent_commits: [],
+        baseline_metrics: null,
+        matching_receipt: null,
+      },
+      diffStat: 'scripts/test_huge.ts | 1100 +',
+      orderedDiff: `diff --git a/scripts/test_huge.ts b/scripts/test_huge.ts\n+++ b/scripts/test_huge.ts\n${hugeLines}`,
+      untrackedPreviews: '',
+    });
+    assert.equal(builtTestTrunc.diffTruncated, true);
+    assert.equal(builtTestTrunc.truncationKind, 'test');
 
     const hugeFileLines = Array.from(
       { length: 1_100 },
@@ -2266,6 +2297,10 @@ await test('Semantic handoff verification handles PASS, FAIL, ESCALATE, truncati
     assert.equal(escalateTrunc.passed, false, 'escalateTrunc should fail');
     assert.equal(escalateTrunc.semantic?.verdict, 'ESCALATE', `escalateTrunc verdict: ${JSON.stringify(escalateTrunc.semantic)}`);
     assert.equal(escalateTrunc.semantic?.diffTruncated, true, `escalateTrunc diffTruncated: ${JSON.stringify(escalateTrunc.semantic)}`);
+    assert.ok(
+      escalateTrunc.semantic?.uncertainTags.some((t) => t.startsWith('prod_diff_truncated(')),
+      `expected prod_diff_truncated tag, got ${JSON.stringify(escalateTrunc.semantic?.uncertainTags)}`,
+    );
     assert.ok((escalateTrunc.semantic?.stateChars ?? 0) <= JEV_HANDOFF_MAX_STATE_CHARS);
 
     // Restore compute.ts before HTTP 500, malformed payload & missing-key tests
@@ -2386,6 +2421,267 @@ await test('Semantic handoff verification handles PASS, FAIL, ESCALATE, truncati
     assert.equal(skipped.semantic?.verdict, 'SKIPPED_DETERMINISTIC_FAIL');
     assert.equal(skipped.semantic?.executionStatus, 'skipped');
     assert.equal(mockHits, hitsBefore, 'must make 0 HTTP calls when deterministic verification fails');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    if (prevUrl === undefined) delete process.env['ALCHM_TYPESAFE_API_URL'];
+    else process.env['ALCHM_TYPESAFE_API_URL'] = prevUrl;
+    if (prevTsKey === undefined) delete process.env['TYPESAFE_API_KEY'];
+    else process.env['TYPESAFE_API_KEY'] = prevTsKey;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 33. Direction 2: alchm brief --semantic via TypeSafe Jev 1.16 loopback
+await test('Semantic brief ranking prunes keyword traps, elevates 1-hop contracts, flags context gaps, and fails closed', async () => {
+  const dir = await createTempRepo('brief-semantic');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-brief-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  const prevUrl = process.env['ALCHM_TYPESAFE_API_URL'];
+  const prevTsKey = process.env['TYPESAFE_API_KEY'];
+
+  let mockStatus = 200;
+  let mockMalformed = false;
+  let mockSufficient = 0.91;
+  let lastRequestBody = '';
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      lastRequestBody = Buffer.concat(chunks).toString('utf8');
+      if (mockStatus !== 200) {
+        res.writeHead(mockStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'simulated failure' }));
+        return;
+      }
+      if (mockMalformed) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ answers: {} }));
+        return;
+      }
+
+      const rawParsed = parseJsonUnknown(lastRequestBody);
+      const stateObj = isRecord(rawParsed) && isRecord(rawParsed['state']) ? rawParsed['state'] : null;
+      const candidatesObj = stateObj && isRecord(stateObj['candidates']) ? stateObj['candidates'] : {};
+      const answers: Record<string, unknown> = {
+        context_sufficient_for_safe_start: { type: 'noul', noul: mockSufficient },
+      };
+      for (const [cid, card] of Object.entries(candidatesObj)) {
+        const p = isRecord(card) && typeof card['path'] === 'string' ? card['path'] : '';
+        if (p.includes('STRIPE_NOTES')) {
+          answers[`role_${cid}`] = {
+            type: 'choice',
+            choice: 'noise_or_tangential',
+            confidence: 0.88,
+            probabilities: {
+              primary_edit_target: 0.04,
+              load_bearing_contract_or_caller: 0.05,
+              verification_or_test_harness: 0.03,
+              noise_or_tangential: 0.88,
+            },
+          };
+        } else if (p.includes('src/types.ts')) {
+          answers[`role_${cid}`] = {
+            type: 'choice',
+            choice: 'load_bearing_contract_or_caller',
+            confidence: 0.84,
+            probabilities: {
+              primary_edit_target: 0.12,
+              load_bearing_contract_or_caller: 0.82,
+              verification_or_test_harness: 0.03,
+              noise_or_tangential: 0.03,
+            },
+          };
+        } else if (p.includes('test_webhook')) {
+          answers[`role_${cid}`] = {
+            type: 'choice',
+            choice: 'verification_or_test_harness',
+            confidence: 0.89,
+            probabilities: {
+              primary_edit_target: 0.05,
+              load_bearing_contract_or_caller: 0.06,
+              verification_or_test_harness: 0.86,
+              noise_or_tangential: 0.03,
+            },
+          };
+        } else if (p.includes('src/webhook.ts')) {
+          answers[`role_${cid}`] = {
+            type: 'choice',
+            choice: 'primary_edit_target',
+            confidence: 0.91,
+            probabilities: {
+              primary_edit_target: 0.9,
+              load_bearing_contract_or_caller: 0.05,
+              verification_or_test_harness: 0.03,
+              noise_or_tangential: 0.02,
+            },
+          };
+        } else {
+          answers[`role_${cid}`] = {
+            type: 'choice',
+            choice: 'noise_or_tangential',
+            confidence: 0.72,
+            probabilities: {
+              primary_edit_target: 0.1,
+              load_bearing_contract_or_caller: 0.12,
+              verification_or_test_harness: 0.06,
+              noise_or_tangential: 0.72,
+            },
+          };
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const mockUrl = `http://127.0.0.1:${addr.port}/v1/systemone`;
+
+  try {
+    process.env['ALCHM_CACHE_DIR'] = cacheDir;
+    process.env['ALCHM_TYPESAFE_API_URL'] = mockUrl;
+    process.env['TYPESAFE_API_KEY'] = 'apikey_test1234567890_mockkey0000111122223333';
+
+    await fs.mkdir(path.join(dir, 'docs'), { recursive: true });
+    await fs.mkdir(path.join(dir, 'scripts'), { recursive: true });
+    await fs.writeFile(
+      path.join(dir, 'src', 'types.ts'),
+      'export interface VerificationEnvelope {\n  valid: boolean;\n  reason: string;\n}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'webhook.ts'),
+      'import type { VerificationEnvelope } from "./types";\nconst sampleKey = "apikey_abcdef1234567890_secret999900001111";\nexport function verifyStripeWebhook(sig: string): VerificationEnvelope {\n  return { valid: Boolean(sig && sampleKey), reason: "checked" };\n}\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'scripts', 'test_webhook.ts'),
+      'import { verifyStripeWebhook } from "../src/webhook";\nconsole.log(verifyStripeWebhook("sig"));\n',
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'docs', 'STRIPE_NOTES.md'),
+      '# Stripe Notes\nStripe stripe stripe historical billing meeting notes about stripe.\n',
+      'utf8',
+    );
+    // (e) Unignored .alchm/runs/old-brief/* must be excluded from candidate discovery
+    const oldRunDir = path.join(dir, '.alchm', 'runs', 'old-brief');
+    await fs.mkdir(oldRunDir, { recursive: true });
+    await fs.writeFile(
+      path.join(oldRunDir, 'extra.ts'),
+      'export const stripeOldBriefLeak = true;\n',
+      'utf8',
+    );
+    await git(dir, ['add', 'src', 'scripts', 'docs']);
+    await git(dir, ['commit', '-m', 'feat: add webhook, contract, test, and notes']);
+
+    // (d0) No --task, no NEXT_SESSION_PROMPT.md, clean tree -> fail closed (no-task-intent)
+    const noIntent = await compileSemanticTaskBrief(dir);
+    assert.equal(noIntent.semantic?.passed, false);
+    assert.equal(noIntent.semantic?.executionStatus, 'no-task-intent');
+
+    // (a) Keyword-trap doc pruned, 1-hop contract + edit target + test bucketed, secret scrubbed, artifact persisted
+    const ranked = await compileSemanticTaskBrief(dir, {
+      taskQuery: 'Harden Stripe webhook verification',
+      maxTokens: 1200,
+    });
+    assert.equal(ranked.semantic?.passed, true, `ranked failed: ${JSON.stringify(ranked.semantic)}`);
+    assert.equal(ranked.semantic?.taskIntentSource, 'explicit_flag');
+    assert.equal(ranked.semantic?.editTargets[0]?.path, 'src/webhook.ts');
+    assert.ok(
+      ranked.semantic?.contractsAndInvariants.some((c) => c.path === 'src/types.ts'),
+      `expected 1-hop contract src/types.ts, got ${JSON.stringify(ranked.semantic?.contractsAndInvariants)}`,
+    );
+    assert.ok(
+      ranked.semantic?.verificationTargets.some((v) => v.path === 'scripts/test_webhook.ts'),
+      'expected scripts/test_webhook.ts in verificationTargets',
+    );
+    assert.ok(
+      ranked.semantic?.prunedNoise.some((n) => n.path === 'docs/STRIPE_NOTES.md'),
+      'expected docs/STRIPE_NOTES.md to be pruned as noise',
+    );
+    assert.ok(
+      !ranked.xml.includes('STRIPE_NOTES.md'),
+      'pruned noise must not appear in result.xml',
+    );
+    assert.ok(
+      !ranked.hotspotFiles.includes('docs/STRIPE_NOTES.md'),
+      'pruned noise must not appear in hotspotFiles',
+    );
+    assert.ok(!lastRequestBody.includes('apikey_abcdef1234567890_secret999900001111'));
+    assert.ok(!lastRequestBody.includes('old-brief'), '.alchm/runs/** leaked into candidate discovery');
+    assert.ok(!ranked.xml.includes('apikey_abcdef1234567890_secret999900001111'));
+    assert.ok(ranked.xml.includes('<edit_targets'));
+    assert.ok(ranked.xml.includes('<contracts_and_invariants'));
+    assert.ok(ranked.semantic?.runDir);
+    const savedReq = await fs.readFile(path.join(ranked.semantic.runDir, 'jev-request.json'), 'utf8');
+    const savedResp = await fs.readFile(path.join(ranked.semantic.runDir, 'jev-response.json'), 'utf8');
+    const savedRanking = await fs.readFile(path.join(ranked.semantic.runDir, 'ranking.json'), 'utf8');
+    assert.ok(!savedReq.includes('apikey_abcdef1234567890_secret999900001111'));
+    assert.ok(savedResp.includes('context_sufficient_for_safe_start'));
+    assert.ok(!savedRanking.includes('apikey_abcdef1234567890_secret999900001111'));
+
+    // (b) CLI --semantic --agent --task exit 0 + NEXT_SESSION_PROMPT.md fallback
+    const cliBin = path.resolve(process.cwd(), 'bin', 'alchm.ts');
+    const cliOk = await runSubprocess(
+      'bun',
+      [cliBin, 'brief', '--semantic', '--agent', '--task', 'Harden Stripe webhook verification', '--repo', dir],
+      { cwd: process.cwd(), timeoutMs: 15_000 },
+    );
+    assert.equal(cliOk.exitCode, 0, `expected exit 0, got ${cliOk.exitCode}: ${cliOk.stdout} ${cliOk.stderr}`);
+    assert.ok(cliOk.stdout.includes('PASS brief=semantic'));
+
+    const { artifact, live } = await captureBaseline(dir, { skipToolchain: true, force: true });
+    const handoffXml = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: live.intake,
+      baseline: artifact,
+    });
+    await fs.writeFile(path.join(dir, DEFAULT_HANDOFF_FILENAME), handoffXml, 'utf8');
+    const fallbackBrief = await compileSemanticTaskBrief(dir);
+    assert.equal(fallbackBrief.semantic?.passed, true);
+    assert.equal(fallbackBrief.semantic?.taskIntentSource, 'handoff_objective');
+
+    // (c) Low context_sufficient_for_safe_start surfaces contextGap = true
+    mockSufficient = 0.18;
+    const gapBrief = await compileSemanticTaskBrief(dir, {
+      taskQuery: 'Fix nonexistent quantum compiler crate',
+    });
+    assert.equal(gapBrief.semantic?.passed, true);
+    assert.equal(gapBrief.semantic?.contextGap, true);
+    assert.ok(gapBrief.semantic?.contextGapReasons.some((r) => r.includes('0.18')));
+    assert.ok(gapBrief.xml.includes('<context_gap>'));
+
+    // (d) HTTP 500, malformed HTTP 200, and missing TYPESAFE_API_KEY fail closed
+    mockStatus = 500;
+    const http500 = await compileSemanticTaskBrief(dir, { taskQuery: 'Harden Stripe webhook' });
+    assert.equal(http500.semantic?.passed, false);
+    assert.equal(http500.semantic?.executionStatus, 'runner-error');
+
+    const cliFail = await runSubprocess(
+      'bun',
+      [cliBin, 'brief', '--semantic', '--agent', '--task', 'Harden Stripe webhook', '--repo', dir],
+      { cwd: process.cwd(), timeoutMs: 15_000 },
+    );
+    assert.equal(cliFail.exitCode, 1);
+
+    mockStatus = 200;
+    mockMalformed = true;
+    const malformed = await compileSemanticTaskBrief(dir, { taskQuery: 'Harden Stripe webhook' });
+    assert.equal(malformed.semantic?.passed, false);
+    assert.equal(malformed.semantic?.executionStatus, 'runner-error');
+
+    mockMalformed = false;
+    delete process.env['TYPESAFE_API_KEY'];
+    const noKey = await compileSemanticTaskBrief(dir, { taskQuery: 'Harden Stripe webhook' });
+    assert.equal(noKey.semantic?.passed, false);
+    assert.equal(noKey.semantic?.executionStatus, 'no-credentials');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];

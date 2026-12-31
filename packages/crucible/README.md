@@ -20,3 +20,15 @@ Leaves `git status` untouched. Ephemeral caches (`verify-receipt.json`, `.tsbuil
 - `crucible check --agent` — Fast change-aware inner loop with tree-hash receipt caching
 - `crucible seal --agent` — Atomic outer loop (verify + monotonic ratchet + handoff + clean-HEAD receipt)
 - `crucible login` / `open` / `sync` — Optional device-code login to sync metadata-only telemetry into AlchmHackStation Deck
+
+## Optional Tier-1 Semantic Commands (TypeSafe Jev 1.16)
+
+Set `TYPESAFE_API_KEY` in your shell or `.env` to enable sub-second, calibrated System One verification and context ranking (all deterministic commands stay offline and backward-compatible when omitted):
+
+```bash
+export TYPESAFE_API_KEY="apikey_..."
+```
+
+- `crucible crosscheck --models typesafe` — Blind Tier-1 hazard, invariant, and change-scope cascade before escalating to a Tier-2 reasoning council
+- `crucible handoff verify --semantic` — Audit `NEXT_SESSION_PROMPT.md` claims against actual git diff and verification receipts (`PASS` / `FAIL` / `ESCALATE`, fail-closed)
+- `crucible brief --semantic [--task "<intent>"]` — Two-stage 1-hop AST import/caller recall + Jev role classification (`Edit Targets`, `Contracts & Invariants`, `Verification Targets`, noise pruning, and `contextGap` detection)
