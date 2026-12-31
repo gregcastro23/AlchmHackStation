@@ -1,8 +1,8 @@
-<session_handoff version="2.4.0" date="2026-12-22" engine="alchm-crucible">
+<session_handoff version="2.5.0" date="2026-12-31" engine="alchm-crucible">
 
   <metadata>
     <repository>AlchmHackStation</repository>
-    <base_branch commit="6c4b9582d1173af0d3816ed1925d844f804c0802">main</base_branch>
+    <base_branch commit="e02da0b92b6f6e403feed0fc9e5464c5bf2e20e2">main</base_branch>
     <baseline_seal sha256="8cb39f844af6d3c19d580497ccde3b10241d9e74c953af3ffb955bd9793f6651" health="66" />
     <hardware_profile>Apple Silicon / 16 GB Unified Memory</hardware_profile>
     <runtime_policy>Bun-strict (bun run ..., bunx ..., bun --bun run dev). Never invoke npm or npx. Ports monitored: 3000 5173 5175 8080 8899.</runtime_policy>
@@ -26,13 +26,7 @@
   </hard_invariants>
 
   <completed_state do_not_reaudit="true">
-    <cold_archive path=".alchm/history/completed-tracks.xml" track_count="1" sha256="8db5cd82fe48c72f611593d5a63f6e2c9f2b8728e87a587ad81e621bcb7dd0e0" />
-    <track id="phase-2" name="Phase 2: Cross-Repo IDL &amp; SpacetimeDB Visualizer">
-      <item>Vite server watcher configured to detect SBF builds in `AlchmAgentsSolana/target/idl/` and broadcast IDLs into `Pentacles/src/idl/` and `Pentacles/target/idl/`.</item>
-      <item>[scripts/generate_types.ts](scripts/generate_types.ts) auto-generates verified TypeScript types in [src/types/hackstation.ts](src/types/hackstation.ts).</item>
-      <item>Zero-overhead native WebSocket client in [src/lib/spacetimedbSocket.ts](src/lib/spacetimedbSocket.ts) connected to `wss://maincloud.spacetimedb.com/database/subscribe/cookingwithcastrollc`.</item>
-      <item>60fps particle dynamics in [src/components/SwarmNexus.tsx](src/components/SwarmNexus.tsx) and live ticker in [src/components/ReducerFeed.tsx](src/components/ReducerFeed.tsx).</item>
-    </track>
+    <cold_archive path=".alchm/history/completed-tracks.xml" track_count="2" sha256="52bcee90952cde311d324e8527add7abd6b2c4af93d8c3222d97736f6c6b9e28" />
     <track id="phase-3" name="Phase 3: Push-Button Token-2022 Pipeline &amp; Canonical Coins">
       <item>All elemental coins aligned with canonical protocol coins: **Spirit**, **Essence**, **Matter**, and **Substance** (4 decimals).</item>
       <item>Pinned Devnet PDAs audited and operator ATAs initialized live on Solana Devnet (`3saLippxRYLsyEHHyxHiCcU4Q9exNWadbxwYZyM5uNdr6dQSJddQNyd8nGpzyF4C7rZXB2cP4dm8y5UAhUZ5siQz`).</item>
@@ -49,16 +43,20 @@
       <item>**Orbital Liquidity Visualizer**: [src/components/TokenLiquidityVisualizer.tsx](src/components/TokenLiquidityVisualizer.tsx) mounted under `Bespoke AMM &amp; Topology` tab.</item>
       <item>**Process Documentation Check**: Fully documented in [PROCESS_DOCUMENTATION_CHECK.md](PROCESS_DOCUMENTATION_CHECK.md).</item>
     </track>
+    <track id="crucible-jev-semantic-handoff" name="Direction 3: Semantic Handoff Verification via TypeSafe Jev 1.16">
+      <item>Extended HandoffIssueKind and added SemanticHandoffVerdict, HandoffFidelityChoice, SemanticHandoffDefectProbabilities, SemanticHandoffAuditArtifact, and optional HandoffVerifyResult.semantic in src/crucible/types.ts.</item>
+      <item>Added JEV_HANDOFF_MAX_STATE_CHARS (58,000), buildJevHandoffVerifyRequest() (secret scrubbing, serialized budget packing, preTruncated and untrackedPreviews truncation propagation), and evaluateJevHandoffVerifyResponse() (strict noul/choice validators and PASS/FAIL/ESCALATE truth table) in src/crucible/models/jevQuestions.ts, aligned to VerifyReceiptRecord fields (tree_kind, tier, health_overall, eslint_warnings, baseline_warnings, diff_violations).</item>
+      <item>Implemented verifySemanticHandoff() in src/crucible/handoff.ts preserving backward compatibility when --semantic is omitted: deterministic verification short-circuits with 0 HTTP calls on failure, fails closed on missing/invalid TYPESAFE_API_KEY or HTTP/auth/malformed errors, prioritizes production diff blocks, excludes .alchm/runs/** and .alchm/cache/** and .alchm/history/** and .alchm/baselines/** from diffs and untracked previews, widens handoff-only dirty trees to working_tree_vs_HEAD~1 and 2-commit clean seals to HEAD~2..HEAD, and writes sanitized jev-request.json, jev-response.json, and verdict.json under .alchm/runs/&lt;ts&gt;-handoff/ (or OS cache dir when uninitialized).</item>
+      <item>Wired --semantic on `alchm handoff verify` in src/cli/commands/crucible.ts with updated help text, compact --agent single-line output, and printBox semantic summary rows.</item>
+      <item>Added Offline Test #32 in scripts/test_crucible_engine.ts covering PASS + redaction/artifacts + CLI exit 0, overclaim FAIL + exit 1, undisclosed scope drift FAIL, uncertain-band ESCALATE, &gt;58k-char space-separated diff truncation ESCALATE, HTTP 500 fail-closed, HTTP 200 malformed payload fail-closed, missing key fail-closed, unignored .alchm/runs/** exclusion, multi-step working_tree_vs_HEAD~1 and HEAD~2..HEAD diff widening, and tampered baseline_seal deterministic short-circuit (0 HTTP hits).</item>
+      <item>Verified locally: bun run build:crucible-pkg (376 KB Node 22+ &amp; Bun clean), bun run test:crucible (32/32 passed), bun run lint (0 errors, 67 baseline warnings), bun run build (tsc -b &amp;&amp; vite build succeeded in 353ms), and alchm check --agent (PASS health=67 seal=8cb39f84 diff=0 warn=67(0 new)).</item>
+    </track>
   </completed_state>
 
   <next_horizon_backlog priority_ordered="true">
     <objective id="CRUCIBLE-P0-BOUNDARIES" priority="P0" order="1" name="Harden Wire Boundaries (JSON Casts &amp; Request Body Parsing)">
       <target_files>
-        vite.config.ts
-        apps/all-aboard/vite.config.ts
-        scripts/generate_types.ts
-        src/lib/all-aboard/fanout.ts
-        src/lib/overmind.ts
+        src/
       </target_files>
       <worker_slice>wire-boundary-parsers</worker_slice>
       <specification>Eliminate 1 wire res.json() cast(s), 2 JSON.parse() cast(s), and 4 unvalidated request body read(s) using runtime type guards.</specification>
@@ -67,11 +65,7 @@
 
     <objective id="CRUCIBLE-P1-CASTS" priority="P1" order="2" name="Burn Down Production Unsafe Casts (as any / as unknown as)">
       <target_files>
-        src/lib/spacetimedbSocket.ts
-        src/components/Token2022CommandCenter.tsx
-        src/components/IntegrationOpsView.tsx
-        src/components/SwarmNexus.tsx
-        apps/consensus-profile/src/lib/astrologyMath.ts
+        src/
       </target_files>
       <worker_slice>type-narrowing-ratchet</worker_slice>
       <specification>Reduce production asAny (25) and asUnknownAs (3) with zero new assertions.</specification>
@@ -80,8 +74,7 @@
 
     <objective id="CRUCIBLE-P2-DEAD-MODULES" priority="P2" order="3" name="Prune or Wire Unreachable Dead Modules">
       <target_files>
-        src/components/Web3HackathonHub.tsx
-        src/lib/diagnosticsEngine.ts
+        src/
       </target_files>
       <worker_slice>dead-module-audit</worker_slice>
       <specification>Review 2 unreachable module(s) under src/ and archive or wire confirmed dead code.</specification>

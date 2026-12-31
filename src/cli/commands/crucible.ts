@@ -7,6 +7,7 @@ import {
   compileNextSessionPrompt,
   previewColdArchive,
   verifyNextSessionPrompt,
+  verifySemanticHandoff,
 } from '../../crucible/handoff';
 import {
   inspectCrucibleHooks,
@@ -96,7 +97,7 @@ ${c.bold('Usage:')} alchm crucible <subcommand> [options]
   ${c.brightCyan('baseline')}      Run live intake + AST + witness scan and show scorecard
   ${c.azure('verify')}        Verify SHA-256 seal, witnesses, diff-guard, ratchet, and handoff drift
   ${c.gold('ratchet')}       Lock monotonic debt improvements into .alchm/baselines/crucible-baseline.json
-  ${c.violet('handoff')}       [compile|verify] Compile or drift-check XML NEXT_SESSION_PROMPT.md
+  ${c.violet('handoff')}       [compile|verify] [--semantic] Compile or verify XML NEXT_SESSION_PROMPT.md
   ${c.azure('brief')}         [--task <ID> | --fix boundaries|dead|types|hygiene] Compact <1,200-token brief
   ${c.emerald('worktree')}      [create|remove|list] Manage isolated ~/alchm-work/ git worktrees
   ${c.azure('hooks')}         [install|status|print] Install pre-push hook with $HOME/.bun/bin PATH
@@ -115,6 +116,7 @@ ${c.bold('Options:')}
   --no-cache             Bypass tree-hash verification receipts
   --pre-push             Require clean HEAD receipt (reject dirty working trees)
   --skip-toolchain       Skip tsc/eslint external passes for fast AST-only scan
+  --semantic             Verify handoff claims vs diff/evidence via TypeSafe Jev 1.16
   --with-build           Run production build during bundle inspection
   --clean-ports          Kill occupied dev ports discovered during intake
   --allow-self-review    Permit single-model offline verification in crosscheck
@@ -652,16 +654,68 @@ ${c.bold('Options:')}
       return;
     }
 
-    const verify = await verifyNextSessionPrompt(repoPath, handoffPath);
+    const semantic = hasFlag(args, '--semantic');
+    const verify = semantic
+      ? await verifySemanticHandoff({
+          repoPath,
+          explicitHandoffPath: handoffPath,
+          baseRef,
+        })
+      : await verifyNextSessionPrompt(repoPath, handoffPath);
+
     if (isJson) {
       console.log(JSON.stringify(verify, null, 2));
       process.exit(verify.passed ? 0 : 1);
     }
-    printBox('Handoff Drift Verification', [
+
+    if (isAgent) {
+      if (verify.semantic) {
+        const s = verify.semantic;
+        const tags = [...s.blockerTags, ...s.uncertainTags].join(',');
+        if (verify.passed) {
+          console.log(
+            `PASS handoff=${verify.version ?? 'unknown'} semantic=PASS fidelity=${s.handoffFidelity ?? 'n/a'} safe=${s.safeForBlindPickup?.toFixed(2) ?? 'n/a'} ${s.durationMs}ms`,
+          );
+        } else {
+          console.log(
+            `${s.verdict} handoff=${verify.version ?? 'unknown'} status=${s.executionStatus}${tags ? ` tags=${tags}` : ''}${s.diffTruncated ? ' truncated=true' : ''} ${s.durationMs}ms`,
+          );
+          for (const issue of verify.issues.slice(0, 5)) {
+            console.log(`  - [${issue.kind}] ${issue.message}`);
+          }
+        }
+      } else {
+        console.log(
+          `${verify.passed ? 'PASS' : 'FAIL'} handoff=${verify.version ?? 'missing'} issues=${verify.issues.length}`,
+        );
+        for (const issue of verify.issues.slice(0, 5)) {
+          console.log(`  - [${issue.kind}] ${issue.message}`);
+        }
+      }
+      process.exit(verify.passed ? 0 : 1);
+    }
+
+    const boxLines = [
       `Verdict: ${verify.passed ? badges.pass : badges.fail}`,
       `Version: ${verify.version ?? 'missing'}`,
       `Issues:  ${verify.issues.length}`,
-    ]);
+    ];
+    if (verify.semantic) {
+      const s = verify.semantic;
+      boxLines.push(
+        `Semantic: ${s.verdict} (${s.model}, ${s.executionStatus}, ${s.durationMs}ms)`,
+        `Scope:    ${s.diffScope} (${s.stateChars} chars${s.diffTruncated ? ', TRUNCATED' : ''})`,
+      );
+      if (s.handoffFidelity) {
+        boxLines.push(
+          `Fidelity: ${s.handoffFidelity} (safe=${s.safeForBlindPickup?.toFixed(2) ?? 'n/a'})`,
+        );
+      }
+      if (s.runDir) {
+        boxLines.push(`Artifact: ${s.runDir}`);
+      }
+    }
+    printBox('Handoff Drift Verification', boxLines);
     for (const issue of verify.issues) {
       console.log(`  - [${issue.severity.toUpperCase()} / ${issue.kind}] ${issue.message}`);
     }

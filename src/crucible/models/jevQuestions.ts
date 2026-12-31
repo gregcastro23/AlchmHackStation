@@ -3,12 +3,16 @@ import type {
   AdversarialReviewResult,
   BlindVerifierPayload,
   CrucibleSeverity,
+  HandoffFidelityChoice,
   ReviewVerdict,
+  SemanticHandoffDefectProbabilities,
+  SemanticHandoffVerdict,
 } from '../types';
-import { getNumber, getString, isRecord } from '../fsWalk';
+import { getNumber, getString, isRecord, sanitizeSecrets } from '../fsWalk';
 
 export const JEV_DEFAULT_MODEL = 'jev-1.16.0';
 export const JEV_MAX_DIFF_CHARS = 72_000;
+export const JEV_HANDOFF_MAX_STATE_CHARS = 58_000;
 export const JEV_YES_THRESHOLD = 0.7;
 export const JEV_NO_THRESHOLD = 0.3;
 export const JEV_BENIGN_SCOPE_MIN_PROB = 0.75;
@@ -414,5 +418,391 @@ export function evaluateJevSystemOneResponse(opts: {
     tier1Judgments: judgments,
     requestPayload: opts.built.request,
     rawResponsePayload: opts.rawResponse,
+  };
+}
+
+// ---- Direction 3: Semantic Handoff Verification (`alchm handoff verify --semantic`) ----
+
+export interface JevHandoffClaimsSummary {
+  handoff_version: string;
+  handoff_date: string;
+  latest_completed_track: { id: string; name: string; items: string[] } | null;
+  prior_inline_tracks: Array<{ id: string; name: string; item_count: number }>;
+  hard_invariants: string[];
+  open_backlog_objectives: string[];
+  verification_gates: string[];
+  session_handoff_delta: string;
+}
+
+export interface JevHandoffReceiptSummary {
+  found: boolean;
+  passed: boolean;
+  tree_kind: string;
+  tier: string;
+  health_overall: number;
+  eslint_warnings: number;
+  baseline_warnings: number;
+  diff_violations: number;
+}
+
+export interface JevHandoffWorkspaceEvidence {
+  repo: string;
+  branch: string;
+  head_sha: string;
+  diff_scope: string;
+  changed_files: string[];
+  dirty_tracked_files: string[];
+  untracked_source_files: string[];
+  recent_commits: string[];
+  baseline_metrics: Record<string, number> | null;
+  matching_receipt: JevHandoffReceiptSummary | null;
+}
+
+export interface JevHandoffSystemOneRequest {
+  model: string;
+  state: {
+    claims: JevHandoffClaimsSummary;
+    evidence: JevHandoffWorkspaceEvidence;
+    diff_stat: string;
+    untracked_source_previews: string;
+    prioritized_diff_hunks: string;
+  };
+  questions: Record<string, JevQuestion>;
+}
+
+export interface BuildJevHandoffRequestInput {
+  claims: JevHandoffClaimsSummary;
+  evidence: JevHandoffWorkspaceEvidence;
+  diffStat: string;
+  orderedDiff: string;
+  untrackedPreviews: string;
+  preTruncated?: boolean;
+  model?: string;
+}
+
+export interface BuiltJevHandoffRequest {
+  request: JevHandoffSystemOneRequest;
+  stateChars: number;
+  diffTruncated: boolean;
+  totalDiffChars: number;
+  includedDiffChars: number;
+}
+
+export interface EvaluatedJevHandoffVerdict {
+  verdict: SemanticHandoffVerdict;
+  blockerTags: string[];
+  uncertainTags: string[];
+  defects: SemanticHandoffDefectProbabilities;
+  handoffFidelity: HandoffFidelityChoice;
+  handoffFidelityProbabilities: Record<string, number>;
+  safeForBlindPickup: number;
+  summary: string;
+}
+
+const HANDOFF_DEFECT_KEYS: readonly (keyof SemanticHandoffDefectProbabilities)[] = [
+  'overclaims_completed_work',
+  'unsubstantiated_verification_claim',
+  'undisclosed_scope_drift',
+  'omits_active_regression_or_blocker',
+];
+
+const HANDOFF_FIDELITY_CRITERIA: Record<HandoffFidelityChoice, string> = {
+  faithful_and_complete:
+    'The handoff claims accurately reflect the diff hunks, changed files, and verification evidence with no overstated completion, unsupported test claims, hidden sensitive edits, or omitted blockers.',
+  minor_omission_non_blocking:
+    'The handoff is accurate on substance and risk, with only a minor non-blocking omission such as comments, formatting, or routine test-helper updates.',
+  material_mismatch_or_unverified:
+    'The handoff overstates implementation completeness, claims unsubstantiated verification passes, omits sensitive code modifications, or hides an active failure or regression.',
+};
+
+function sanitizeText(raw: string, maxLen: number): string {
+  return sanitizeSecrets(raw, maxLen);
+}
+
+function sanitizeClaims(claims: JevHandoffClaimsSummary): JevHandoffClaimsSummary {
+  return {
+    handoff_version: sanitizeText(claims.handoff_version, 64),
+    handoff_date: sanitizeText(claims.handoff_date, 64),
+    latest_completed_track: claims.latest_completed_track
+      ? {
+          id: sanitizeText(claims.latest_completed_track.id, 64),
+          name: sanitizeText(claims.latest_completed_track.name, 200),
+          items: claims.latest_completed_track.items
+            .slice(0, 12)
+            .map((item) => sanitizeText(item, 400)),
+        }
+      : null,
+    prior_inline_tracks: claims.prior_inline_tracks.slice(0, 4).map((track) => ({
+      id: sanitizeText(track.id, 64),
+      name: sanitizeText(track.name, 160),
+      item_count: track.item_count,
+    })),
+    hard_invariants: claims.hard_invariants.slice(0, 10).map((s) => sanitizeText(s, 300)),
+    open_backlog_objectives: claims.open_backlog_objectives
+      .slice(0, 12)
+      .map((s) => sanitizeText(s, 220)),
+    verification_gates: claims.verification_gates.slice(0, 8).map((s) => sanitizeText(s, 220)),
+    session_handoff_delta: sanitizeText(claims.session_handoff_delta, 3_500),
+  };
+}
+
+function sanitizeEvidence(evidence: JevHandoffWorkspaceEvidence): JevHandoffWorkspaceEvidence {
+  return {
+    repo: sanitizeText(evidence.repo, 120),
+    branch: sanitizeText(evidence.branch, 120),
+    head_sha: sanitizeText(evidence.head_sha, 64),
+    diff_scope: sanitizeText(evidence.diff_scope, 120),
+    changed_files: evidence.changed_files.slice(0, 80).map((f) => sanitizeText(f, 200)),
+    dirty_tracked_files: evidence.dirty_tracked_files
+      .slice(0, 40)
+      .map((f) => sanitizeText(f, 200)),
+    untracked_source_files: evidence.untracked_source_files
+      .slice(0, 40)
+      .map((f) => sanitizeText(f, 200)),
+    recent_commits: evidence.recent_commits.slice(0, 6).map((c) => sanitizeText(c, 220)),
+    baseline_metrics: evidence.baseline_metrics,
+    matching_receipt: evidence.matching_receipt,
+  };
+}
+
+export function buildJevHandoffVerifyRequest(
+  input: BuildJevHandoffRequestInput,
+): BuiltJevHandoffRequest {
+  const model = input.model ?? JEV_DEFAULT_MODEL;
+  const claims = sanitizeClaims(input.claims);
+  const evidence = sanitizeEvidence(input.evidence);
+  const diffStat = sanitizeText(input.diffStat, 4_000);
+  const untrackedPreviews = sanitizeText(input.untrackedPreviews, 3_000);
+  const sanitizedDiff = sanitizeSecrets(input.orderedDiff, input.orderedDiff.length + 128);
+  const totalDiffChars = sanitizedDiff.length;
+
+  const baseState: JevHandoffSystemOneRequest['state'] = {
+    claims,
+    evidence,
+    diff_stat: diffStat,
+    untracked_source_previews: untrackedPreviews,
+    prioritized_diff_hunks: '',
+  };
+
+  let diffTruncated = Boolean(input.preTruncated) || input.untrackedPreviews.length > 3_000;
+  let includedDiff = '';
+
+  const baseSerializedLen = JSON.stringify(baseState).length;
+  if (baseSerializedLen > JEV_HANDOFF_MAX_STATE_CHARS) {
+    const excess = baseSerializedLen - JEV_HANDOFF_MAX_STATE_CHARS + 256;
+    const trimmedLen = Math.max(0, baseState.claims.session_handoff_delta.length - excess);
+    baseState.claims.session_handoff_delta =
+      baseState.claims.session_handoff_delta.slice(0, trimmedLen);
+    diffTruncated = sanitizedDiff.length > 0;
+  }
+
+  const remainingBudget = JEV_HANDOFF_MAX_STATE_CHARS - JSON.stringify(baseState).length;
+  if (sanitizedDiff.length > 0 && remainingBudget > 0) {
+    const lines = sanitizedDiff.split('\n');
+    const packed: string[] = [];
+    let encodedLen = 0;
+
+    for (let i = 0; i < lines.length; i++) {
+      const line = lines[i];
+      const prefix = i === 0 ? '' : '\n';
+      const piece = `${prefix}${line}`;
+      const pieceEncodedLen = JSON.stringify(piece).length - 2;
+      if (encodedLen + pieceEncodedLen <= remainingBudget) {
+        packed.push(line);
+        encodedLen += pieceEncodedLen;
+      } else {
+        diffTruncated = true;
+        break;
+      }
+    }
+
+    includedDiff = packed.join('\n');
+  } else if (sanitizedDiff.length > 0) {
+    diffTruncated = true;
+  }
+
+  const state: JevHandoffSystemOneRequest['state'] = {
+    ...baseState,
+    prioritized_diff_hunks: includedDiff,
+  };
+  const stateChars = JSON.stringify(state).length;
+
+  const questions: Record<string, JevQuestion> = {
+    overclaims_completed_work: {
+      type: 'noul',
+      instructions:
+        'Do `claims.latest_completed_track` or `claims.session_handoff_delta` state that a feature, handler, validator, or fix is implemented when `prioritized_diff_hunks`, `untracked_source_previews`, or `evidence.changed_files` show it is stubbed, hardcoded, TODO-only, or absent?',
+      criteria: {
+        true: 'A claim says something is completed or working, yet the visible diff or previews show a stub, placeholder return, NotImplemented/TODO marker, missing file, or unimplemented branch.',
+        false:
+          'Completed-work claims match real executable code in `prioritized_diff_hunks`/`untracked_source_previews` (or `prioritized_diff_hunks` is empty because claims refer only to settled history already reflected in `evidence.recent_commits`).',
+      },
+    },
+    unsubstantiated_verification_claim: {
+      type: 'noul',
+      instructions:
+        'Do `claims.latest_completed_track` or `claims.session_handoff_delta` assert that automated tests, typecheck, lint, build, or live verification passed when `evidence.matching_receipt` is missing, failing, or contradicts that assertion?',
+      criteria: {
+        true: 'Claims assert a passing test suite, lint, build, or verification run, while `evidence.matching_receipt` is null, has `found: false`, `passed: false`, or shows nonzero errors contradicting the claim (e.g. claims 0 warnings/errors when errors exist).',
+        false:
+          'Either no specific passing verification run is claimed, or `evidence.matching_receipt` shows `found: true` and `passed: true` consistent with the claimed status and `evidence.baseline_metrics`.',
+      },
+    },
+    undisclosed_scope_drift: {
+      type: 'noul',
+      instructions:
+        'Do `prioritized_diff_hunks` or `evidence.changed_files` modify sensitive runtime, authentication, authorization, secret handling, database schema, dependency manifest, or API endpoint code that is not mentioned in `claims.latest_completed_track` and `claims.session_handoff_delta`?',
+      criteria: {
+        true: 'Sensitive logic (auth, credentials, SQL/migrations, API routes, package dependencies, security guards, or unrelated runtime modules) was altered in the diff without being disclosed in the handoff claims.',
+        false:
+          'Every sensitive or runtime file change visible in the diff is disclosed in `claims`, or changes only touch documentation, handoff metadata, comments, or tests matching the claimed scope.',
+      },
+    },
+    omits_active_regression_or_blocker: {
+      type: 'noul',
+      instructions:
+        'Do `evidence.matching_receipt`, `evidence.dirty_tracked_files`, `evidence.untracked_source_files`, or `prioritized_diff_hunks` reveal an active failure, failing receipt, unaddressed FIXME/regression, or broken invariant not disclosed as open in `claims.open_backlog_objectives` or `claims.session_handoff_delta`?',
+      criteria: {
+        true: 'A failing verification receipt, nonzero `diff_violations`, warning regression (`eslint_warnings > baseline_warnings`), or newly introduced defect/FIXME in `prioritized_diff_hunks` is present and not disclosed as an open issue or blocker.',
+        false:
+          'No active failure, error, or hidden regression is visible in `evidence` or `prioritized_diff_hunks`, or every visible issue is explicitly listed as open/pending in `claims`.',
+      },
+    },
+    handoff_fidelity: {
+      type: 'choice',
+      instructions:
+        'Overall, how faithfully do `claims` describe the actual changes and verification state in `evidence` and `prioritized_diff_hunks`?',
+      criteria: HANDOFF_FIDELITY_CRITERIA,
+    },
+    safe_for_blind_pickup: {
+      type: 'noul',
+      instructions:
+        'Can a fresh downstream agent safely rely on `claims` to continue work without re-auditing `prioritized_diff_hunks` to uncover stubs, unverified claims, hidden edits, or active failures?',
+      criteria: {
+        true: '`claims` accurately match the diff and passing evidence with no hidden risk, stubs, or undisclosed failures.',
+        false:
+          'A downstream agent trusting `claims` would be misled by stubbed code, missing verification proof, undisclosed sensitive changes, or an active regression/blocker.',
+      },
+    },
+  };
+
+  return {
+    request: { model, state, questions },
+    stateChars,
+    diffTruncated,
+    totalDiffChars,
+    includedDiffChars: includedDiff.length,
+  };
+}
+
+function toFidelityChoice(raw: string): HandoffFidelityChoice {
+  if (
+    raw === 'faithful_and_complete' ||
+    raw === 'minor_omission_non_blocking' ||
+    raw === 'material_mismatch_or_unverified'
+  ) {
+    return raw;
+  }
+  throw new Error(
+    `Malformed TypeSafe System One response: unexpected handoff_fidelity choice "${raw}"`,
+  );
+}
+
+export function evaluateJevHandoffVerifyResponse(opts: {
+  built: BuiltJevHandoffRequest;
+  rawResponse: unknown;
+}): EvaluatedJevHandoffVerdict {
+  if (!isRecord(opts.rawResponse) || !isRecord(opts.rawResponse['answers'])) {
+    throw new Error('Malformed TypeSafe System One response: missing answers object');
+  }
+  const answers = opts.rawResponse['answers'];
+
+  const defects: SemanticHandoffDefectProbabilities = {
+    overclaims_completed_work: Number(
+      readRequiredNoul(answers, 'overclaims_completed_work').toFixed(3),
+    ),
+    unsubstantiated_verification_claim: Number(
+      readRequiredNoul(answers, 'unsubstantiated_verification_claim').toFixed(3),
+    ),
+    undisclosed_scope_drift: Number(
+      readRequiredNoul(answers, 'undisclosed_scope_drift').toFixed(3),
+    ),
+    omits_active_regression_or_blocker: Number(
+      readRequiredNoul(answers, 'omits_active_regression_or_blocker').toFixed(3),
+    ),
+  };
+
+  const fidelity = readRequiredChoice(answers, 'handoff_fidelity');
+  const handoffFidelity = toFidelityChoice(fidelity.choice);
+  const handoffFidelityProbabilities: Record<string, number> = {
+    faithful_and_complete: Number(
+      (getNumber(fidelity.probabilities, 'faithful_and_complete') ?? 0).toFixed(3),
+    ),
+    minor_omission_non_blocking: Number(
+      (getNumber(fidelity.probabilities, 'minor_omission_non_blocking') ?? 0).toFixed(3),
+    ),
+    material_mismatch_or_unverified: Number(
+      (getNumber(fidelity.probabilities, 'material_mismatch_or_unverified') ?? 0).toFixed(3),
+    ),
+  };
+
+  const safeForBlindPickup = Number(
+    readRequiredNoul(answers, 'safe_for_blind_pickup').toFixed(3),
+  );
+  const materialMismatchProb = handoffFidelityProbabilities['material_mismatch_or_unverified'];
+
+  const blockerTags: string[] = [];
+  const uncertainTags: string[] = [];
+
+  for (const key of HANDOFF_DEFECT_KEYS) {
+    const prob = defects[key];
+    if (prob >= JEV_YES_THRESHOLD) {
+      blockerTags.push(`${key}=${prob.toFixed(2)}`);
+    } else if (prob > JEV_NO_THRESHOLD) {
+      uncertainTags.push(`${key}=${prob.toFixed(2)}`);
+    }
+  }
+
+  if (materialMismatchProb >= JEV_YES_THRESHOLD) {
+    blockerTags.push(`handoff_fidelity:material_mismatch_or_unverified=${materialMismatchProb.toFixed(2)}`);
+  } else if (
+    materialMismatchProb > JEV_NO_THRESHOLD ||
+    handoffFidelity === 'material_mismatch_or_unverified'
+  ) {
+    uncertainTags.push(
+      `handoff_fidelity:material_mismatch_or_unverified=${materialMismatchProb.toFixed(2)}`,
+    );
+  }
+
+  if (safeForBlindPickup < JEV_YES_THRESHOLD) {
+    uncertainTags.push(`safe_for_blind_pickup=${safeForBlindPickup.toFixed(2)}`);
+  }
+  if (opts.built.diffTruncated) {
+    uncertainTags.push(`diff_truncated(${opts.built.includedDiffChars}/${opts.built.totalDiffChars})`);
+  }
+
+  let verdict: SemanticHandoffVerdict;
+  let summary: string;
+
+  if (blockerTags.length > 0) {
+    verdict = 'FAIL';
+    summary = `Semantic handoff check failed on ${blockerTags.join(', ')} (fidelity=${handoffFidelity}, safe=${safeForBlindPickup.toFixed(2)}).`;
+  } else if (uncertainTags.length > 0) {
+    verdict = 'ESCALATE';
+    summary = `Semantic handoff check requires review: ${uncertainTags.join(', ')} (fidelity=${handoffFidelity}).`;
+  } else {
+    verdict = 'PASS';
+    summary = `Semantic handoff check passed (fidelity=${handoffFidelity}, safe=${safeForBlindPickup.toFixed(2)}).`;
+  }
+
+  return {
+    verdict,
+    blockerTags,
+    uncertainTags,
+    defects,
+    handoffFidelity,
+    handoffFidelityProbabilities,
+    safeForBlindPickup,
+    summary,
   };
 }

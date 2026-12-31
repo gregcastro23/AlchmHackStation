@@ -339,7 +339,48 @@ export type HandoffIssueKind =
   | 'SEAL_DRIFT'
   | 'METRIC_DRIFT'
   | 'HEAD_DRIFT'
-  | 'ARCHIVE_TAMPERED';
+  | 'ARCHIVE_TAMPERED'
+  | 'SEMANTIC_MISMATCH'
+  | 'SEMANTIC_ESCALATE'
+  | 'SEMANTIC_UNAVAILABLE';
+
+export type SemanticHandoffVerdict =
+  | 'PASS'
+  | 'FAIL'
+  | 'ESCALATE'
+  | 'FAIL_CLOSED'
+  | 'SKIPPED_DETERMINISTIC_FAIL';
+
+export type HandoffFidelityChoice =
+  | 'faithful_and_complete'
+  | 'minor_omission_non_blocking'
+  | 'material_mismatch_or_unverified';
+
+export interface SemanticHandoffDefectProbabilities {
+  overclaims_completed_work: number;
+  unsubstantiated_verification_claim: number;
+  undisclosed_scope_drift: number;
+  omits_active_regression_or_blocker: number;
+}
+
+export interface SemanticHandoffAuditArtifact {
+  verdict: SemanticHandoffVerdict;
+  model: string;
+  executionStatus: 'ok' | 'skipped' | 'no-credentials' | 'auth-error' | 'runner-error';
+  durationMs: number;
+  diffScope: string;
+  diffTruncated: boolean;
+  stateChars: number;
+  blockerTags: string[];
+  uncertainTags: string[];
+  defects: SemanticHandoffDefectProbabilities | null;
+  handoffFidelity: HandoffFidelityChoice | null;
+  handoffFidelityProbabilities: Record<string, number> | null;
+  safeForBlindPickup: number | null;
+  summary: string;
+  runDir: string | null;
+  error?: string;
+}
 
 export interface HandoffVerifyIssue {
   kind: HandoffIssueKind;
@@ -356,6 +397,7 @@ export interface HandoffVerifyResult {
   embeddedSeal: string | null;
   embeddedHead: string | null;
   issues: HandoffVerifyIssue[];
+  semantic?: SemanticHandoffAuditArtifact;
 }
 
 export interface CompletedTrackInput {

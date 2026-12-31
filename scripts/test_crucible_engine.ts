@@ -60,8 +60,14 @@ import {
 } from '../src/crucible/worktree';
 import {
   COMPLETED_ARCHIVE_REL_PATH,
+  DEFAULT_HANDOFF_FILENAME,
   previewColdArchive,
+  verifySemanticHandoff,
 } from '../src/crucible/handoff';
+import {
+  JEV_HANDOFF_MAX_STATE_CHARS,
+  buildJevHandoffVerifyRequest,
+} from '../src/crucible/models/jevQuestions';
 import http from 'node:http';
 import {
   inspectCrucibleHooks,
@@ -2049,6 +2055,347 @@ await test('TypeSafe Jev 1.16 cascade handles clean approve, hazard block, uncer
     await fs.rm(dir, { recursive: true, force: true });
     await fs.rm(cacheDir, { recursive: true, force: true });
     await fs.rm(emptyHome, { recursive: true, force: true });
+  }
+});
+
+// 32. Direction 3: alchm handoff verify --semantic via TypeSafe Jev 1.16 loopback
+await test('Semantic handoff verification handles PASS, FAIL, ESCALATE, truncation, HTTP 500, missing key, and deterministic short-circuit', async () => {
+  const dir = await createTempRepo('handoff-semantic');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-handoff-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  const prevUrl = process.env['ALCHM_TYPESAFE_API_URL'];
+  const prevTsKey = process.env['TYPESAFE_API_KEY'];
+
+  let mockStatus = 200;
+  let mockMalformedBody = false;
+  let mockHits = 0;
+  let mockOverclaim = 0.04;
+  let mockUnsubstantiated = 0.05;
+  let mockScopeDrift = 0.03;
+  const mockOmitsBlocker = 0.02;
+  let mockFidelity = 'faithful_and_complete';
+  let mockMaterialProb = 0.03;
+  let mockSafe = 0.94;
+  let lastRequestBody = '';
+
+  const server = http.createServer((req, res) => {
+    mockHits++;
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      lastRequestBody = Buffer.concat(chunks).toString('utf8');
+      if (mockStatus !== 200) {
+        res.writeHead(mockStatus, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'simulated failure' }));
+        return;
+      }
+      if (mockMalformedBody) {
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ answers: {} }));
+        return;
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(
+        JSON.stringify({
+          answers: {
+            overclaims_completed_work: { type: 'noul', noul: mockOverclaim },
+            unsubstantiated_verification_claim: { type: 'noul', noul: mockUnsubstantiated },
+            undisclosed_scope_drift: { type: 'noul', noul: mockScopeDrift },
+            omits_active_regression_or_blocker: { type: 'noul', noul: mockOmitsBlocker },
+            handoff_fidelity: {
+              type: 'choice',
+              choice: mockFidelity,
+              confidence: 0.92,
+              probabilities: {
+                faithful_and_complete: mockFidelity === 'faithful_and_complete' ? 0.92 : 0.04,
+                minor_omission_non_blocking: mockFidelity === 'minor_omission_non_blocking' ? 0.9 : 0.05,
+                material_mismatch_or_unverified: mockMaterialProb,
+              },
+            },
+            safe_for_blind_pickup: { type: 'noul', noul: mockSafe },
+          },
+        }),
+      );
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const mockUrl = `http://127.0.0.1:${addr.port}/v1/systemone`;
+
+  try {
+    process.env['ALCHM_CACHE_DIR'] = cacheDir;
+    process.env['ALCHM_TYPESAFE_API_URL'] = mockUrl;
+    process.env['TYPESAFE_API_KEY'] = 'apikey_test1234567890_mockkey0000111122223333';
+
+    // Capture baseline + compile valid NEXT_SESSION_PROMPT.md + commit cleanly
+    const { artifact: baseline } = await captureBaseline(dir, { skipToolchain: true });
+    const intake = await inspectCodebase(dir);
+    const handoffPath = path.join(dir, DEFAULT_HANDOFF_FILENAME);
+    const xml = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake,
+      baseline,
+      completedTrackToAppend: {
+        id: '10',
+        name: 'Add clean helper',
+        items: ['Implemented clean helper and embedded sample token apikey_abcdef1234567890_secret999900001111'],
+      },
+    });
+    await fs.writeFile(handoffPath, xml, 'utf8');
+    await git(dir, ['add', '.']);
+    await git(dir, ['commit', '-m', 'chore: baseline and handoff']);
+
+    // (a) Faithful handoff -> PASS + sanitized artifact persistence + CLI --semantic --agent exit 0
+    const passRes = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(passRes.passed, true, `passRes failed: ${JSON.stringify(passRes)}`);
+    assert.equal(passRes.semantic?.verdict, 'PASS', `passRes verdict: ${passRes.semantic?.verdict}`);
+    assert.equal(passRes.semantic?.executionStatus, 'ok');
+    assert.equal(passRes.semantic?.diffTruncated, false, `passRes unexpectedly truncated: ${passRes.semantic?.stateChars}`);
+    assert.ok((passRes.semantic?.stateChars ?? 0) <= JEV_HANDOFF_MAX_STATE_CHARS);
+    assert.ok(passRes.semantic?.runDir);
+    assert.ok(!lastRequestBody.includes('apikey_abcdef1234567890_secret999900001111'));
+    const savedReq = await fs.readFile(path.join(passRes.semantic.runDir, 'jev-request.json'), 'utf8');
+    const savedResp = await fs.readFile(path.join(passRes.semantic.runDir, 'jev-response.json'), 'utf8');
+    const savedVerdict = await fs.readFile(path.join(passRes.semantic.runDir, 'verdict.json'), 'utf8');
+    assert.ok(!savedReq.includes('apikey_abcdef1234567890_secret999900001111'));
+    assert.ok(savedReq.includes('[REDACTED]'));
+    assert.ok(savedResp.includes('safe_for_blind_pickup'));
+    assert.ok(savedVerdict.includes('"verdict": "PASS"'));
+
+    const cliBin = path.resolve(process.cwd(), 'bin', 'alchm.ts');
+    const cliPass = await runSubprocess(
+      'bun',
+      [cliBin, 'handoff', 'verify', '--semantic', '--agent', '--repo', dir],
+      { cwd: process.cwd(), timeoutMs: 15_000 },
+    );
+    assert.equal(cliPass.exitCode, 0, `expected exit 0, got ${cliPass.exitCode}: ${cliPass.stdout} ${cliPass.stderr}`);
+    assert.ok(cliPass.stdout.includes('semantic=PASS'));
+
+    // (b) Overclaimed / stubbed implementation -> FAIL + exit 1
+    mockOverclaim = 0.88;
+    mockUnsubstantiated = 0.81;
+    mockFidelity = 'material_mismatch_or_unverified';
+    mockMaterialProb = 0.86;
+    mockSafe = 0.14;
+    const failOverclaim = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(failOverclaim.passed, false, 'failOverclaim should fail');
+    assert.equal(failOverclaim.semantic?.verdict, 'FAIL');
+    assert.ok(failOverclaim.issues.some((i) => i.kind === 'SEMANTIC_MISMATCH'));
+    assert.ok(failOverclaim.semantic?.blockerTags.some((t) => t.startsWith('overclaims_completed_work=')));
+    const cliFail = await runSubprocess(
+      'bun',
+      [cliBin, 'handoff', 'verify', '--semantic', '--agent', '--repo', dir],
+      { cwd: process.cwd(), timeoutMs: 15_000 },
+    );
+    assert.equal(cliFail.exitCode, 1);
+    assert.ok(cliFail.stdout.startsWith('FAIL '));
+
+    // (c) Undisclosed scope drift -> FAIL
+    mockOverclaim = 0.05;
+    mockUnsubstantiated = 0.05;
+    mockScopeDrift = 0.91;
+    mockFidelity = 'material_mismatch_or_unverified';
+    mockMaterialProb = 0.79;
+    mockSafe = 0.21;
+    const failDrift = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(failDrift.passed, false, 'failDrift should fail');
+    assert.equal(failDrift.semantic?.verdict, 'FAIL');
+    assert.ok(failDrift.semantic?.blockerTags.some((t) => t.startsWith('undisclosed_scope_drift=')));
+
+    // (d) Uncertain band (0.30..0.70) -> ESCALATE
+    mockScopeDrift = 0.48;
+    mockFidelity = 'minor_omission_non_blocking';
+    mockMaterialProb = 0.22;
+    mockSafe = 0.62;
+    const escalateUncertain = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(escalateUncertain.passed, false, 'escalateUncertain should fail');
+    assert.equal(escalateUncertain.semantic?.verdict, 'ESCALATE');
+    assert.ok(escalateUncertain.issues.some((i) => i.kind === 'SEMANTIC_ESCALATE'));
+
+    // (d2) >58,000-char diff truncation forces ESCALATE even with clean probabilities
+    mockScopeDrift = 0.02;
+    mockFidelity = 'faithful_and_complete';
+    mockMaterialProb = 0.02;
+    mockSafe = 0.96;
+    const hugeLines = Array.from(
+      { length: 1_100 },
+      (_, i) => `+export const item_${i} = ${i} + " realistic code words for state budget check";`,
+    ).join('\n');
+    const builtHuge = buildJevHandoffVerifyRequest({
+      claims: {
+        handoff_version: '1.0.0',
+        handoff_date: '2026-12-30',
+        latest_completed_track: null,
+        prior_inline_tracks: [],
+        hard_invariants: [],
+        open_backlog_objectives: [],
+        verification_gates: [],
+        session_handoff_delta: '',
+      },
+      evidence: {
+        repo: 'demo',
+        branch: 'main',
+        head_sha: 'abc',
+        diff_scope: 'working_tree_vs_HEAD',
+        changed_files: ['src/huge.ts'],
+        dirty_tracked_files: ['src/huge.ts'],
+        untracked_source_files: [],
+        recent_commits: [],
+        baseline_metrics: null,
+        matching_receipt: null,
+      },
+      diffStat: 'src/huge.ts | 1100 +',
+      orderedDiff: `diff --git a/src/huge.ts b/src/huge.ts\n+++ b/src/huge.ts\n${hugeLines}`,
+      untrackedPreviews: '',
+    });
+    assert.equal(builtHuge.diffTruncated, true, 'builtHuge should truncate');
+    assert.ok(builtHuge.stateChars <= JEV_HANDOFF_MAX_STATE_CHARS);
+
+    const hugeFileLines = Array.from(
+      { length: 1_100 },
+      (_, i) => `export const entry_${i} = ${i} + " realistic code words for state budget check";`,
+    ).join('\n');
+    await fs.writeFile(
+      path.join(dir, 'src', 'compute.ts'),
+      `${hugeFileLines}\nexport function compute(x: unknown): number { return (x as number) + 1; }\n`,
+      'utf8',
+    );
+    const escalateTrunc = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(escalateTrunc.passed, false, 'escalateTrunc should fail');
+    assert.equal(escalateTrunc.semantic?.verdict, 'ESCALATE', `escalateTrunc verdict: ${JSON.stringify(escalateTrunc.semantic)}`);
+    assert.equal(escalateTrunc.semantic?.diffTruncated, true, `escalateTrunc diffTruncated: ${JSON.stringify(escalateTrunc.semantic)}`);
+    assert.ok((escalateTrunc.semantic?.stateChars ?? 0) <= JEV_HANDOFF_MAX_STATE_CHARS);
+
+    // Restore compute.ts before HTTP 500, malformed payload & missing-key tests
+    await git(dir, ['checkout', '--', 'src/compute.ts']);
+
+    // (e) HTTP 500 -> fail-closed (runner-error)
+    mockStatus = 500;
+    const http500 = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(http500.passed, false);
+    assert.equal(http500.semantic?.verdict, 'FAIL_CLOSED');
+    assert.equal(http500.semantic?.executionStatus, 'runner-error');
+    assert.ok(http500.issues.some((i) => i.kind === 'SEMANTIC_UNAVAILABLE'));
+
+    // (e1) HTTP 200 malformed { answers: {} } -> fail-closed (runner-error)
+    mockStatus = 200;
+    mockMalformedBody = true;
+    const malformed = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(malformed.passed, false, 'malformed payload must fail closed');
+    assert.equal(malformed.semantic?.verdict, 'FAIL_CLOSED');
+    assert.equal(malformed.semantic?.executionStatus, 'runner-error');
+    mockMalformedBody = false;
+
+    // (e2) Missing TYPESAFE_API_KEY -> fail-closed (no-credentials)
+    mockStatus = 200;
+    delete process.env['TYPESAFE_API_KEY'];
+    const noKey = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(noKey.passed, false);
+    assert.equal(noKey.semantic?.verdict, 'FAIL_CLOSED');
+    assert.equal(noKey.semantic?.executionStatus, 'no-credentials');
+
+    // (f) Unignored .alchm/runs/** artifacts must not leak into untracked previews or trip truncation
+    process.env['TYPESAFE_API_KEY'] = 'apikey_test1234567890_mockkey0000111122223333';
+    mockStatus = 200;
+    mockMalformedBody = false;
+    mockOverclaim = 0.03;
+    mockUnsubstantiated = 0.03;
+    mockScopeDrift = 0.02;
+    mockFidelity = 'faithful_and_complete';
+    mockMaterialProb = 0.02;
+    mockSafe = 0.95;
+    const priorRunDir = path.join(dir, '.alchm', 'runs', 'prior-handoff');
+    await fs.mkdir(priorRunDir, { recursive: true });
+    await fs.writeFile(
+      path.join(priorRunDir, 'jev-request.json'),
+      JSON.stringify({ prior: 'prior-handoff '.repeat(120) }),
+      'utf8',
+    );
+    await fs.writeFile(path.join(priorRunDir, 'jev-response.json'), '{"ok":true}\n', 'utf8');
+    await fs.writeFile(path.join(priorRunDir, 'verdict.json'), '{"verdict":"PASS"}\n', 'utf8');
+    await fs.writeFile(path.join(priorRunDir, 'extra.ts'), 'export const leaked = true;\n', 'utf8');
+    const unignoredRunsRes = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(unignoredRunsRes.passed, true, `unignoredRunsRes failed: ${JSON.stringify(unignoredRunsRes)}`);
+    assert.equal(unignoredRunsRes.semantic?.diffTruncated, false);
+    assert.ok(!lastRequestBody.includes('prior-handoff'), '.alchm/runs/** leaked into Jev payload');
+    await fs.rm(path.join(dir, '.alchm', 'runs'), { recursive: true, force: true });
+
+    // (g) Multi-step commit -> uncommitted handoff (working_tree_vs_HEAD~1) -> clean committed seal (HEAD~2..HEAD)
+    await fs.appendFile(
+      path.join(dir, 'src', 'compute.ts'),
+      'export function doubleVal(n: number): number { return n * 2; }\n',
+      'utf8',
+    );
+    await git(dir, ['add', 'src/compute.ts']);
+    await git(dir, ['commit', '-m', 'feat: add doubleVal']);
+    const handoffXmlG = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: await inspectCodebase(dir),
+      baseline,
+      existingHandoffPath: handoffPath,
+      completedTrackToAppend: {
+        id: '11',
+        name: 'Add doubleVal',
+        items: ['Added doubleVal helper in src/compute.ts'],
+      },
+    });
+    await fs.writeFile(handoffPath, handoffXmlG, 'utf8');
+    const dirtyHandoffOnlyRes = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(
+      dirtyHandoffOnlyRes.passed,
+      true,
+      `dirtyHandoffOnlyRes failed: ${JSON.stringify(dirtyHandoffOnlyRes)}`,
+    );
+    assert.equal(
+      dirtyHandoffOnlyRes.semantic?.diffScope,
+      'working_tree_vs_HEAD~1',
+      `expected working_tree_vs_HEAD~1, got ${dirtyHandoffOnlyRes.semantic?.diffScope}`,
+    );
+    assert.ok(lastRequestBody.includes('doubleVal'), 'widened working_tree_vs_HEAD~1 diff must include doubleVal');
+
+    await fs.rm(path.join(dir, '.alchm', 'runs'), { recursive: true, force: true });
+    await git(dir, ['add', 'NEXT_SESSION_PROMPT.md', '.alchm']);
+    await git(dir, ['commit', '-m', 'docs: seal track 11']);
+    const cleanTwoCommitRes = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(
+      cleanTwoCommitRes.passed,
+      true,
+      `cleanTwoCommitRes failed: ${JSON.stringify(cleanTwoCommitRes)}`,
+    );
+    assert.equal(
+      cleanTwoCommitRes.semantic?.diffScope,
+      'HEAD~2..HEAD',
+      `expected HEAD~2..HEAD, got ${cleanTwoCommitRes.semantic?.diffScope}`,
+    );
+    assert.equal(cleanTwoCommitRes.semantic?.diffTruncated, false);
+    assert.ok(lastRequestBody.includes('doubleVal'), 'widened HEAD~2..HEAD diff must include doubleVal');
+    await fs.rm(path.join(dir, '.alchm', 'runs'), { recursive: true, force: true });
+
+    // (e3) Tampered baseline_seal -> deterministic fail skips Jev with 0 HTTP hits
+    process.env['TYPESAFE_API_KEY'] = 'apikey_test1234567890_mockkey0000111122223333';
+    const tamperedXml = handoffXmlG.replace(
+      /<baseline_seal\s+sha256="[^"]+"/,
+      '<baseline_seal sha256="0000000000000000000000000000000000000000000000000000000000000000"',
+    );
+    await fs.writeFile(handoffPath, tamperedXml, 'utf8');
+    const hitsBefore = mockHits;
+    const skipped = await verifySemanticHandoff({ repoPath: dir });
+    assert.equal(skipped.passed, false);
+    assert.equal(skipped.semantic?.verdict, 'SKIPPED_DETERMINISTIC_FAIL');
+    assert.equal(skipped.semantic?.executionStatus, 'skipped');
+    assert.equal(mockHits, hitsBefore, 'must make 0 HTTP calls when deterministic verification fails');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    if (prevUrl === undefined) delete process.env['ALCHM_TYPESAFE_API_URL'];
+    else process.env['ALCHM_TYPESAFE_API_URL'] = prevUrl;
+    if (prevTsKey === undefined) delete process.env['TYPESAFE_API_KEY'];
+    else process.env['TYPESAFE_API_KEY'] = prevTsKey;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
   }
 });
 

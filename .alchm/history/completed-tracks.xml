@@ -1,6 +1,12 @@
-<completed_tracks_archive schema_version="1" repo="AlchmHackStation" track_count="1">
+<completed_tracks_archive schema_version="1" repo="AlchmHackStation" track_count="2">
     <track id="phase-1" name="Phase 1: Environment &amp; Network Bindings">
       <item>`.env` configured with dedicated Solana RPCs and SpacetimeDB cloud module `cookingwithcastrollc`.</item>
       <item>Hardware probe [scripts/check_cli_auth.ts](scripts/check_cli_auth.ts) registered to active developer identity (`AhNRjjyhJ4dR6ZSvWyJNSpbJFbFnxhkRdUNMY31fJ3S5`).</item>
+    </track>
+    <track id="phase-2" name="Phase 2: Cross-Repo IDL &amp; SpacetimeDB Visualizer">
+      <item>Vite server watcher configured to detect SBF builds in `AlchmAgentsSolana/target/idl/` and broadcast IDLs into `Pentacles/src/idl/` and `Pentacles/target/idl/`.</item>
+      <item>[scripts/generate_types.ts](scripts/generate_types.ts) auto-generates verified TypeScript types in [src/types/hackstation.ts](src/types/hackstation.ts).</item>
+      <item>Zero-overhead native WebSocket client in [src/lib/spacetimedbSocket.ts](src/lib/spacetimedbSocket.ts) connected to `wss://maincloud.spacetimedb.com/database/subscribe/cookingwithcastrollc`.</item>
+      <item>60fps particle dynamics in [src/components/SwarmNexus.tsx](src/components/SwarmNexus.tsx) and live ticker in [src/components/ReducerFeed.tsx](src/components/ReducerFeed.tsx).</item>
     </track>
 </completed_tracks_archive>

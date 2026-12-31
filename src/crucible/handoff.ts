@@ -8,6 +8,7 @@ import type {
   CrucibleBaselineArtifact,
   HandoffVerifyIssue,
   HandoffVerifyResult,
+  SemanticHandoffAuditArtifact,
 } from './types';
 import {
   computeSha256Hex,
@@ -17,7 +18,24 @@ import {
   parseJsonUnknown,
   pathExists,
   runSubprocess,
+  sanitizeSecrets,
 } from './fsWalk';
+import { resolveRepoCacheDir } from './cachePaths';
+import { inspectCodebase } from './intake';
+import {
+  computeWorkspaceTreeState,
+  isEphemeralCrucibleCachePath,
+  readMatchingReceipt,
+} from './receipt';
+import { hasPlausibleApiKey } from './models/registry';
+import { classifyRunnerError, prioritizeProductionDiffBlocks } from './models/runners';
+import {
+  JEV_DEFAULT_MODEL,
+  buildJevHandoffVerifyRequest,
+  evaluateJevHandoffVerifyResponse,
+  type JevHandoffClaimsSummary,
+  type JevHandoffReceiptSummary,
+} from './models/jevQuestions';
 
 export const DEFAULT_HANDOFF_FILENAME = 'NEXT_SESSION_PROMPT.md';
 export const DEFAULT_BASELINE_REL_PATH = '.alchm/baselines/crucible-baseline.json';
@@ -1246,4 +1264,700 @@ export async function verifyNextSessionPrompt(
 
 export function hashHandoffContent(xml: string): string {
   return computeSha256Hex(xml);
+}
+
+// ---- Direction 3: Semantic Handoff Verification (`alchm handoff verify --semantic`) ----
+
+export interface VerifySemanticHandoffOptions {
+  repoPath: string;
+  explicitHandoffPath?: string;
+  baselineOverride?: CrucibleBaselineArtifact | null;
+  baseRef?: string;
+  model?: string;
+  timeoutMs?: number;
+}
+
+function stripXmlForClaim(raw: string): string {
+  return unescapeXml(raw.replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim());
+}
+
+function parseAttrMap(attrText: string): Record<string, string> {
+  const map: Record<string, string> = {};
+  const re = /([a-zA-Z0-9_:-]+)\s*=\s*"([^"]*)"/g;
+  let m: RegExpExecArray | null = re.exec(attrText);
+  while (m) {
+    map[m[1]] = unescapeXml(m[2]);
+    m = re.exec(attrText);
+  }
+  return map;
+}
+
+function extractSemanticClaims(
+  xml: string,
+  version: string | null,
+  date: string | null,
+  sessionHandoffDelta: string,
+): JevHandoffClaimsSummary {
+  const completedBlock = extractXmlTagBlock(xml, 'completed_state') ?? '';
+  const parsedTracks: Array<{ id: string; name: string; items: string[] }> = [];
+  const trackRe = /<track\b([^>]*)>([\s\S]*?)<\/track>/gi;
+  let tm: RegExpExecArray | null = trackRe.exec(completedBlock);
+  while (tm) {
+    const attrs = parseAttrMap(tm[1]);
+    const items: string[] = [];
+    const itemRe = /<item\b[^>]*>([\s\S]*?)<\/item>/gi;
+    let im: RegExpExecArray | null = itemRe.exec(tm[2]);
+    while (im) {
+      const text = stripXmlForClaim(im[1]);
+      if (text) items.push(text.slice(0, 400));
+      im = itemRe.exec(tm[2]);
+    }
+    parsedTracks.push({
+      id: attrs['id'] ?? String(parsedTracks.length + 1),
+      name: attrs['name'] ?? 'Completed track',
+      items,
+    });
+    tm = trackRe.exec(completedBlock);
+  }
+
+  const latestTrack = parsedTracks.length > 0 ? parsedTracks[parsedTracks.length - 1] : null;
+  const priorInlineTracks = parsedTracks
+    .slice(Math.max(0, parsedTracks.length - 3), Math.max(0, parsedTracks.length - 1))
+    .map((t) => ({
+      id: t.id,
+      name: t.name,
+      item_count: t.items.length,
+    }));
+
+  const invBlock = extractXmlTagBlock(xml, 'hard_invariants') ?? '';
+  const hardInvariants: string[] = [];
+  const invRe = /<invariant\b([^>]*)>([\s\S]*?)<\/invariant>/gi;
+  let invm: RegExpExecArray | null = invRe.exec(invBlock);
+  while (invm && hardInvariants.length < 10) {
+    const attrs = parseAttrMap(invm[1]);
+    const id = attrs['id'] ?? 'invariant';
+    const body = stripXmlForClaim(invm[2]);
+    if (body) {
+      hardInvariants.push(`${id}: ${body.slice(0, 220)}`);
+    } else if (attrs['metrics']) {
+      hardInvariants.push(`${id}: ${attrs['metrics'].slice(0, 220)}`);
+    }
+    invm = invRe.exec(invBlock);
+  }
+
+  const backlogBlock = extractXmlTagBlock(xml, 'next_horizon_backlog') ?? '';
+  const openBacklogObjectives: string[] = [];
+  const objRe = /<objective\b([^>]*)>([\s\S]*?)<\/objective>/gi;
+  let om: RegExpExecArray | null = objRe.exec(backlogBlock);
+  while (om && openBacklogObjectives.length < 12) {
+    const attrs = parseAttrMap(om[1]);
+    const id = attrs['id'] ?? 'OBJ';
+    const priority = attrs['priority'] ? ` [${attrs['priority']}]` : '';
+    const name = attrs['name'] ?? stripXmlForClaim(om[2]).slice(0, 120);
+    openBacklogObjectives.push(`${id}${priority}: ${name}`);
+    om = objRe.exec(backlogBlock);
+  }
+
+  const gatesBlock = extractXmlTagBlock(xml, 'verification_gates') ?? '';
+  const verificationGates: string[] = [];
+  const gateRe = /<(?:gate|step|command)\b([^>]*)>([\s\S]*?)<\/(?:gate|step|command)>/gi;
+  let gm: RegExpExecArray | null = gateRe.exec(gatesBlock);
+  while (gm && verificationGates.length < 8) {
+    const attrs = parseAttrMap(gm[1]);
+    const text = stripXmlForClaim(gm[2]);
+    const label = attrs['id'] ?? attrs['name'] ?? '';
+    if (text) {
+      verificationGates.push(label ? `${label}: ${text.slice(0, 180)}` : text.slice(0, 180));
+    }
+    gm = gateRe.exec(gatesBlock);
+  }
+
+  return {
+    handoff_version: version ?? 'unknown',
+    handoff_date: date ?? 'unknown',
+    latest_completed_track: latestTrack
+      ? {
+          id: latestTrack.id,
+          name: latestTrack.name,
+          items: latestTrack.items.slice(0, 12),
+        }
+      : null,
+    prior_inline_tracks: priorInlineTracks,
+    hard_invariants: hardInvariants,
+    open_backlog_objectives: openBacklogObjectives,
+    verification_gates: verificationGates,
+    session_handoff_delta: sessionHandoffDelta.slice(0, 3_500),
+  };
+}
+
+function extractAddedLinesFromDiffBlock(block: string): string {
+  const added: string[] = [];
+  for (const line of block.split('\n')) {
+    if (line.startsWith('+++ ')) continue;
+    if (line.startsWith('+')) {
+      added.push(line.slice(1));
+    }
+  }
+  return added.join('\n').trim();
+}
+
+function extractFileFromDiffBlock(block: string): string {
+  const plusMatch = /^\+\+\+\s+b\/(.+)$/m.exec(block);
+  if (plusMatch && plusMatch[1].trim() !== '/dev/null') return plusMatch[1].trim();
+  const minusMatch = /^---\s+a\/(.+)$/m.exec(block);
+  if (minusMatch && minusMatch[1].trim() !== '/dev/null') return minusMatch[1].trim();
+  const headerMatch = /^diff --git a\/(.+?) b\/(.+)$/m.exec(block);
+  if (headerMatch) return headerMatch[2].trim();
+  return '';
+}
+
+function normalizeRelPath(relPath: string): string {
+  return relPath.replace(/\\/g, '/').replace(/^\.\//, '');
+}
+
+function isCrucibleEphemeralOrRunPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath);
+  return (
+    isEphemeralCrucibleCachePath(norm) ||
+    norm.startsWith('.alchm/runs/') ||
+    norm.startsWith('.alchm/cache/')
+  );
+}
+
+function isCrucibleNonCodeArtifactPath(relPath: string): boolean {
+  const norm = normalizeRelPath(relPath);
+  return (
+    isCrucibleEphemeralOrRunPath(norm) ||
+    norm.startsWith('.alchm/history/') ||
+    norm.startsWith('.alchm/baselines/')
+  );
+}
+
+function splitHandoffDiffBlocks(
+  rawDiff: string,
+  handoffBaseName: string,
+): {
+  changedFiles: string[];
+  nonHandoffBlocks: string[];
+  deltaParts: string[];
+} {
+  const changedFilesSet = new Set<string>();
+  const nonHandoffBlocks: string[] = [];
+  const deltaParts: string[] = [];
+
+  if (rawDiff.trim().length > 0) {
+    const blocks = rawDiff.includes('diff --git ')
+      ? rawDiff.split(/(?=^diff --git )/m).filter((b) => b.length > 0)
+      : [rawDiff];
+
+    for (const block of blocks) {
+      const file = extractFileFromDiffBlock(block);
+      if (file && isCrucibleEphemeralOrRunPath(file)) {
+        continue;
+      }
+      if (file) changedFilesSet.add(file);
+      const isHandoffFile =
+        file === DEFAULT_HANDOFF_FILENAME ||
+        file === handoffBaseName ||
+        file.endsWith(`/${handoffBaseName}`);
+
+      if (isHandoffFile) {
+        const added = extractAddedLinesFromDiffBlock(block);
+        if (added) deltaParts.push(added);
+      } else if (!isCrucibleNonCodeArtifactPath(file)) {
+        nonHandoffBlocks.push(block);
+      }
+    }
+  }
+
+  return {
+    changedFiles: [...changedFilesSet],
+    nonHandoffBlocks,
+    deltaParts,
+  };
+}
+
+async function collectHandoffDiffEvidence(opts: {
+  repoPath: string;
+  handoffBaseName: string;
+  baseRef?: string;
+  dirtyTrackedFiles: readonly string[];
+  untrackedSourceFiles: readonly string[];
+}): Promise<{
+  diffScope: string;
+  diffStat: string;
+  orderedDiff: string;
+  sessionHandoffDelta: string;
+  changedFiles: string[];
+  untrackedPreviews: string;
+  untrackedTruncated: boolean;
+}> {
+  const { repoPath, handoffBaseName, baseRef, dirtyTrackedFiles, untrackedSourceFiles } = opts;
+  const cleanDirty = dirtyTrackedFiles.filter((f) => !isCrucibleEphemeralOrRunPath(f));
+  const cleanUntracked = untrackedSourceFiles.filter(
+    (f) => !isCrucibleEphemeralOrRunPath(f) && !normalizeRelPath(f).startsWith('.alchm/'),
+  );
+  let diffScope: string;
+  let rawDiff: string;
+  let diffStat: string;
+
+  if (baseRef) {
+    diffScope = `diff_vs_${baseRef}`;
+    const [dRes, sRes] = await Promise.all([
+      runSubprocess('git', ['--no-optional-locks', 'diff', '--unified=3', baseRef], {
+        cwd: repoPath,
+        timeoutMs: 10_000,
+      }),
+      runSubprocess('git', ['--no-optional-locks', 'diff', '--stat', baseRef], {
+        cwd: repoPath,
+        timeoutMs: 5_000,
+      }),
+    ]);
+    rawDiff = dRes.exitCode === 0 ? dRes.stdout : '';
+    diffStat = sRes.exitCode === 0 ? sRes.stdout.trim() : '';
+  } else if (cleanDirty.length > 0 || cleanUntracked.length > 0) {
+    diffScope = 'working_tree_vs_HEAD';
+    const [dRes, sRes] = await Promise.all([
+      runSubprocess('git', ['--no-optional-locks', 'diff', '--unified=3', 'HEAD'], {
+        cwd: repoPath,
+        timeoutMs: 10_000,
+      }),
+      runSubprocess('git', ['--no-optional-locks', 'diff', '--stat', 'HEAD'], {
+        cwd: repoPath,
+        timeoutMs: 5_000,
+      }),
+    ]);
+    rawDiff = dRes.exitCode === 0 ? dRes.stdout : '';
+    diffStat = sRes.exitCode === 0 ? sRes.stdout.trim() : '';
+  } else {
+    const prevRes = await runSubprocess(
+      'git',
+      ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', 'HEAD~1'],
+      { cwd: repoPath, timeoutMs: 3_000 },
+    );
+    if (prevRes.exitCode === 0 && prevRes.stdout.trim()) {
+      diffScope = 'HEAD~1..HEAD';
+      const [dRes, sRes] = await Promise.all([
+        runSubprocess('git', ['--no-optional-locks', 'diff', '--unified=3', 'HEAD~1..HEAD'], {
+          cwd: repoPath,
+          timeoutMs: 10_000,
+        }),
+        runSubprocess('git', ['--no-optional-locks', 'diff', '--stat', 'HEAD~1..HEAD'], {
+          cwd: repoPath,
+          timeoutMs: 5_000,
+        }),
+      ]);
+      rawDiff = dRes.exitCode === 0 ? dRes.stdout : '';
+      diffStat = sRes.exitCode === 0 ? sRes.stdout.trim() : '';
+    } else {
+      diffScope = 'HEAD';
+      const [dRes, sRes] = await Promise.all([
+        runSubprocess(
+          'git',
+          ['--no-optional-locks', 'show', '--format=', '--patch', '--unified=3', 'HEAD'],
+          { cwd: repoPath, timeoutMs: 10_000 },
+        ),
+        runSubprocess(
+          'git',
+          ['--no-optional-locks', 'show', '--format=', '--stat', 'HEAD'],
+          { cwd: repoPath, timeoutMs: 5_000 },
+        ),
+      ]);
+      rawDiff = dRes.exitCode === 0 ? dRes.stdout : '';
+      diffStat = sRes.exitCode === 0 ? sRes.stdout.trim() : '';
+    }
+  }
+
+  let split = splitHandoffDiffBlocks(rawDiff, handoffBaseName);
+
+  // Fallback A: handoff-only dirty tree on top of committed code -> widen to working_tree_vs_HEAD~1
+  if (
+    !baseRef &&
+    diffScope === 'working_tree_vs_HEAD' &&
+    split.nonHandoffBlocks.length === 0 &&
+    cleanUntracked.length === 0
+  ) {
+    const prevRes = await runSubprocess(
+      'git',
+      ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', 'HEAD~1'],
+      { cwd: repoPath, timeoutMs: 3_000 },
+    );
+    if (prevRes.exitCode === 0 && prevRes.stdout.trim()) {
+      const [dRes, sRes] = await Promise.all([
+        runSubprocess('git', ['--no-optional-locks', 'diff', '--unified=3', 'HEAD~1'], {
+          cwd: repoPath,
+          timeoutMs: 10_000,
+        }),
+        runSubprocess('git', ['--no-optional-locks', 'diff', '--stat', 'HEAD~1'], {
+          cwd: repoPath,
+          timeoutMs: 5_000,
+        }),
+      ]);
+      if (dRes.exitCode === 0) {
+        diffScope = 'working_tree_vs_HEAD~1';
+        rawDiff = dRes.stdout;
+        diffStat = sRes.exitCode === 0 ? sRes.stdout.trim() : diffStat;
+        split = splitHandoffDiffBlocks(rawDiff, handoffBaseName);
+      }
+    }
+  }
+
+  // Fallback B: 2-commit code-then-seal clean tree -> widen to HEAD~2..HEAD
+  if (!baseRef && diffScope === 'HEAD~1..HEAD' && split.nonHandoffBlocks.length === 0) {
+    const prev2Res = await runSubprocess(
+      'git',
+      ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', 'HEAD~2'],
+      { cwd: repoPath, timeoutMs: 3_000 },
+    );
+    if (prev2Res.exitCode === 0 && prev2Res.stdout.trim()) {
+      const [dRes, sRes] = await Promise.all([
+        runSubprocess('git', ['--no-optional-locks', 'diff', '--unified=3', 'HEAD~2..HEAD'], {
+          cwd: repoPath,
+          timeoutMs: 10_000,
+        }),
+        runSubprocess('git', ['--no-optional-locks', 'diff', '--stat', 'HEAD~2..HEAD'], {
+          cwd: repoPath,
+          timeoutMs: 5_000,
+        }),
+      ]);
+      if (dRes.exitCode === 0) {
+        diffScope = 'HEAD~2..HEAD';
+        rawDiff = dRes.stdout;
+        diffStat = sRes.exitCode === 0 ? sRes.stdout.trim() : diffStat;
+        split = splitHandoffDiffBlocks(rawDiff, handoffBaseName);
+      }
+    }
+  }
+
+  const changedFilesSet = new Set<string>(split.changedFiles);
+  const orderedDiff = prioritizeProductionDiffBlocks(split.nonHandoffBlocks.join(''));
+  const sessionHandoffDelta = split.deltaParts.join('\n').slice(0, 3_500);
+
+  const previewParts: string[] = [];
+  let untrackedTruncated = cleanUntracked.length > 3;
+  for (const rel of cleanUntracked.slice(0, 3)) {
+    changedFilesSet.add(rel);
+    try {
+      const fullPath = path.resolve(repoPath, rel);
+      if (fullPath.startsWith(repoPath + path.sep)) {
+        const raw = await fs.readFile(fullPath, 'utf8');
+        if (raw.length > 800) {
+          untrackedTruncated = true;
+        }
+        previewParts.push(`### ${rel}\n${raw.slice(0, 800)}`);
+      }
+    } catch {
+      // Ignore unreadable untracked file during preview collection
+    }
+  }
+
+  return {
+    diffScope,
+    diffStat,
+    orderedDiff,
+    sessionHandoffDelta,
+    changedFiles: [...changedFilesSet],
+    untrackedPreviews: previewParts.join('\n\n'),
+    untrackedTruncated,
+  };
+}
+
+async function resolveSemanticRunDir(repoPath: string): Promise<string> {
+  const stamp = new Date().toISOString().replace(/[:.]/g, '-');
+  const baselineExists = await pathExists(path.join(repoPath, DEFAULT_BASELINE_REL_PATH));
+  const root = baselineExists
+    ? path.join(repoPath, '.alchm', 'runs')
+    : path.join(await resolveRepoCacheDir(repoPath), 'runs');
+  const runDir = path.join(root, `${stamp}-handoff`);
+  await fs.mkdir(runDir, { recursive: true });
+  return runDir;
+}
+
+async function writeSanitizedJsonFile(filePath: string, payload: unknown): Promise<void> {
+  const serialized = JSON.stringify(payload, null, 2);
+  const scrubbed = sanitizeSecrets(serialized, serialized.length + 128);
+  await fs.writeFile(filePath, scrubbed, 'utf8');
+}
+
+export async function verifySemanticHandoff(
+  opts: VerifySemanticHandoffOptions,
+): Promise<HandoffVerifyResult> {
+  const repoPath = path.resolve(opts.repoPath);
+  const handoffPath = opts.explicitHandoffPath
+    ? path.resolve(opts.explicitHandoffPath)
+    : path.join(repoPath, DEFAULT_HANDOFF_FILENAME);
+  const model = opts.model ?? JEV_DEFAULT_MODEL;
+  const timeoutMs = opts.timeoutMs ?? 15_000;
+
+  // Deterministic checks always gate semantic verification (0 HTTP calls on failure).
+  const deterministic = await verifyNextSessionPrompt(
+    repoPath,
+    handoffPath,
+    opts.baselineOverride,
+  );
+  if (!deterministic.passed) {
+    const semantic: SemanticHandoffAuditArtifact = {
+      verdict: 'SKIPPED_DETERMINISTIC_FAIL',
+      model,
+      executionStatus: 'skipped',
+      durationMs: 0,
+      diffScope: 'skipped',
+      diffTruncated: false,
+      stateChars: 0,
+      blockerTags: [],
+      uncertainTags: [],
+      defects: null,
+      handoffFidelity: null,
+      handoffFidelityProbabilities: null,
+      safeForBlindPickup: null,
+      summary: 'Skipped semantic Jev check because deterministic handoff verification failed.',
+      runDir: null,
+    };
+    return { ...deterministic, semantic };
+  }
+
+  const apiKey = process.env['TYPESAFE_API_KEY'];
+  if (!hasPlausibleApiKey(apiKey) || !apiKey) {
+    const semantic: SemanticHandoffAuditArtifact = {
+      verdict: 'FAIL_CLOSED',
+      model,
+      executionStatus: 'no-credentials',
+      durationMs: 0,
+      diffScope: 'none',
+      diffTruncated: false,
+      stateChars: 0,
+      blockerTags: [],
+      uncertainTags: [],
+      defects: null,
+      handoffFidelity: null,
+      handoffFidelityProbabilities: null,
+      safeForBlindPickup: null,
+      summary: 'TYPESAFE_API_KEY missing or invalid; semantic handoff check failed closed.',
+      runDir: null,
+      error: 'TYPESAFE_API_KEY not set',
+    };
+    return {
+      ...deterministic,
+      passed: false,
+      issues: [
+        ...deterministic.issues,
+        {
+          kind: 'SEMANTIC_UNAVAILABLE',
+          severity: 'error',
+          message: semantic.summary,
+        },
+      ],
+      semantic,
+    };
+  }
+
+  const xmlContent = await fs.readFile(handoffPath, 'utf8');
+  const [intake, logRes] = await Promise.all([
+    inspectCodebase(repoPath),
+    runSubprocess('git', ['--no-optional-locks', 'log', '-n', '4', '--oneline'], {
+      cwd: repoPath,
+      timeoutMs: 4_000,
+    }),
+  ]);
+
+  let baselineInfo: ReturnType<typeof readBaselineJsonSyncShape> = null;
+  if (opts.baselineOverride) {
+    baselineInfo = readBaselineJsonSyncShape(opts.baselineOverride);
+  } else {
+    const baselinePath = path.join(repoPath, DEFAULT_BASELINE_REL_PATH);
+    if (await pathExists(baselinePath)) {
+      try {
+        baselineInfo = readBaselineJsonSyncShape(
+          parseJsonUnknown(await fs.readFile(baselinePath, 'utf8')),
+        );
+      } catch {
+        baselineInfo = null;
+      }
+    }
+  }
+
+  const baselineSeal = baselineInfo?.sealSha256 ?? deterministic.embeddedSeal ?? 'NO_BASELINE';
+  const treeState = await computeWorkspaceTreeState(repoPath, baselineSeal);
+  const matchingReceipt = await readMatchingReceipt(repoPath, treeState, {
+    requireCleanHead: false,
+    requireFullTier: false,
+  });
+
+  const receiptSummary: JevHandoffReceiptSummary | null = matchingReceipt
+    ? {
+        found: true,
+        passed: matchingReceipt.passed,
+        tree_kind: matchingReceipt.treeKind,
+        tier: matchingReceipt.tier,
+        health_overall: matchingReceipt.healthOverall,
+        eslint_warnings: matchingReceipt.eslintWarnings,
+        baseline_warnings: matchingReceipt.baselineWarnings,
+        diff_violations: matchingReceipt.diffViolations,
+      }
+    : null;
+
+  const diffEvidence = await collectHandoffDiffEvidence({
+    repoPath,
+    handoffBaseName: path.basename(handoffPath),
+    baseRef: opts.baseRef,
+    dirtyTrackedFiles: intake.dirtyTrackedFiles,
+    untrackedSourceFiles: intake.untrackedSourceFiles,
+  });
+
+  const recentCommits =
+    logRes.exitCode === 0
+      ? logRes.stdout
+          .split('\n')
+          .map((line) => line.trim())
+          .filter(Boolean)
+      : [];
+
+  const claims = extractSemanticClaims(
+    xmlContent,
+    deterministic.version,
+    deterministic.date,
+    diffEvidence.sessionHandoffDelta,
+  );
+
+  const cleanEvidenceDirty = intake.dirtyTrackedFiles.filter(
+    (f) => !isCrucibleEphemeralOrRunPath(f),
+  );
+  const cleanEvidenceUntracked = intake.untrackedSourceFiles.filter(
+    (f) => !isCrucibleEphemeralOrRunPath(f) && !normalizeRelPath(f).startsWith('.alchm/'),
+  );
+
+  const built = buildJevHandoffVerifyRequest({
+    claims,
+    evidence: {
+      repo: intake.repoName,
+      branch: intake.branch,
+      head_sha: intake.headSha,
+      diff_scope: diffEvidence.diffScope,
+      changed_files: diffEvidence.changedFiles,
+      dirty_tracked_files: cleanEvidenceDirty,
+      untracked_source_files: cleanEvidenceUntracked,
+      recent_commits: recentCommits,
+      baseline_metrics: baselineInfo ? baselineInfo.metrics : null,
+      matching_receipt: receiptSummary,
+    },
+    diffStat: diffEvidence.diffStat,
+    orderedDiff: diffEvidence.orderedDiff,
+    untrackedPreviews: diffEvidence.untrackedPreviews,
+    preTruncated: diffEvidence.untrackedTruncated,
+    model,
+  });
+
+  const runDir = await resolveSemanticRunDir(repoPath);
+  await writeSanitizedJsonFile(path.join(runDir, 'jev-request.json'), built.request);
+
+  const endpoint =
+    process.env['ALCHM_TYPESAFE_API_URL'] || 'https://api.typesafe.ai/v1/systemone';
+  const startedAt = Date.now();
+  let rawResponse: unknown = null;
+  let responseReceived = false;
+
+  try {
+    const res = await fetch(endpoint, {
+      method: 'POST',
+      headers: {
+        Authorization: `Bearer ${apiKey}`,
+        'Content-Type': 'application/json',
+      },
+      body: JSON.stringify(built.request),
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (!res.ok) {
+      throw new Error(`TypeSafe HTTP ${res.status}`);
+    }
+    rawResponse = parseJsonUnknown(await res.text());
+    responseReceived = true;
+    await writeSanitizedJsonFile(path.join(runDir, 'jev-response.json'), rawResponse);
+
+    const evaluated = evaluateJevHandoffVerifyResponse({ built, rawResponse });
+    const durationMs = Date.now() - startedAt;
+    const semantic: SemanticHandoffAuditArtifact = {
+      verdict: evaluated.verdict,
+      model,
+      executionStatus: 'ok',
+      durationMs,
+      diffScope: diffEvidence.diffScope,
+      diffTruncated: built.diffTruncated,
+      stateChars: built.stateChars,
+      blockerTags: evaluated.blockerTags,
+      uncertainTags: evaluated.uncertainTags,
+      defects: evaluated.defects,
+      handoffFidelity: evaluated.handoffFidelity,
+      handoffFidelityProbabilities: evaluated.handoffFidelityProbabilities,
+      safeForBlindPickup: evaluated.safeForBlindPickup,
+      summary: evaluated.summary,
+      runDir,
+    };
+
+    const issues: HandoffVerifyIssue[] = [...deterministic.issues];
+    if (evaluated.verdict === 'FAIL') {
+      issues.push({
+        kind: 'SEMANTIC_MISMATCH',
+        severity: 'error',
+        message: evaluated.summary,
+        ref: evaluated.blockerTags[0],
+      });
+    } else if (evaluated.verdict === 'ESCALATE') {
+      issues.push({
+        kind: 'SEMANTIC_ESCALATE',
+        severity: 'error',
+        message: evaluated.summary,
+        ref: evaluated.uncertainTags[0],
+      });
+    }
+
+    const result: HandoffVerifyResult = {
+      ...deterministic,
+      passed: evaluated.verdict === 'PASS',
+      issues,
+      semantic,
+    };
+    await writeSanitizedJsonFile(path.join(runDir, 'verdict.json'), result);
+    return result;
+  } catch (err) {
+    const durationMs = Date.now() - startedAt;
+    const rawMsg = err instanceof Error ? err.message : String(err);
+    const cleanMsg = sanitizeSecrets(rawMsg, 260);
+    const errKind = classifyRunnerError(cleanMsg);
+    if (!responseReceived && rawResponse !== null) {
+      await writeSanitizedJsonFile(path.join(runDir, 'jev-response.json'), rawResponse);
+    }
+    const semantic: SemanticHandoffAuditArtifact = {
+      verdict: 'FAIL_CLOSED',
+      model,
+      executionStatus: errKind === 'auth' ? 'auth-error' : 'runner-error',
+      durationMs,
+      diffScope: diffEvidence.diffScope,
+      diffTruncated: built.diffTruncated,
+      stateChars: built.stateChars,
+      blockerTags: [],
+      uncertainTags: [],
+      defects: null,
+      handoffFidelity: null,
+      handoffFidelityProbabilities: null,
+      safeForBlindPickup: null,
+      summary: `Semantic handoff verification failed closed (${errKind}): ${cleanMsg}`,
+      runDir,
+      error: cleanMsg,
+    };
+    const result: HandoffVerifyResult = {
+      ...deterministic,
+      passed: false,
+      issues: [
+        ...deterministic.issues,
+        {
+          kind: 'SEMANTIC_UNAVAILABLE',
+          severity: 'error',
+          message: semantic.summary,
+        },
+      ],
+      semantic,
+    };
+    await writeSanitizedJsonFile(path.join(runDir, 'verdict.json'), result);
+    return result;
+  }
 }
