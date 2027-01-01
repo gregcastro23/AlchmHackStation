@@ -25,14 +25,15 @@ import { inspectCodebase } from './intake';
 import {
   computeWorkspaceTreeState,
   isEphemeralCrucibleCachePath,
+  readCleanReceiptForCommit,
   readMatchingReceipt,
 } from './receipt';
 import { hasPlausibleApiKey } from './models/registry';
 import { classifyRunnerError, prioritizeProductionDiffBlocks } from './models/runners';
 import {
   JEV_DEFAULT_MODEL,
-  buildJevHandoffVerifyRequest,
-  evaluateJevHandoffVerifyResponse,
+  buildJevHandoffVerifyWindows,
+  evaluateJevHandoffVerifyMultiWindowResponses,
   type JevHandoffClaimsSummary,
   type JevHandoffReceiptSummary,
 } from './models/jevQuestions';
@@ -1777,11 +1778,31 @@ export async function verifySemanticHandoff(
   }
 
   const baselineSeal = baselineInfo?.sealSha256 ?? deterministic.embeddedSeal ?? 'NO_BASELINE';
-  const treeState = await computeWorkspaceTreeState(repoPath, baselineSeal);
-  const matchingReceipt = await readMatchingReceipt(repoPath, treeState, {
-    requireCleanHead: false,
-    requireFullTier: false,
-  });
+  const isCommitRange = Boolean(opts.baseRef && opts.baseRef.includes('..'));
+  let targetSha = '';
+  let matchingReceipt: Awaited<ReturnType<typeof readMatchingReceipt>>;
+
+  if (isCommitRange && opts.baseRef) {
+    const rawTargetRef = opts.baseRef.includes('...')
+      ? opts.baseRef.split('...')[1]
+      : opts.baseRef.split('..')[1];
+    const targetRef = rawTargetRef?.trim() || 'HEAD';
+    const revRes = await runSubprocess(
+      'git',
+      ['--no-optional-locks', 'rev-parse', '--verify', '--quiet', `${targetRef}^{commit}`],
+      { cwd: repoPath, timeoutMs: 3_000 },
+    );
+    targetSha = revRes.exitCode === 0 ? revRes.stdout.trim() : '';
+    matchingReceipt = targetSha
+      ? await readCleanReceiptForCommit(repoPath, targetSha, baselineSeal)
+      : null;
+  } else {
+    const treeState = await computeWorkspaceTreeState(repoPath, baselineSeal);
+    matchingReceipt = await readMatchingReceipt(repoPath, treeState, {
+      requireCleanHead: false,
+      requireFullTier: false,
+    });
+  }
 
   const receiptSummary: JevHandoffReceiptSummary | null = matchingReceipt
     ? {
@@ -1796,12 +1817,15 @@ export async function verifySemanticHandoff(
       }
     : null;
 
+  const scopedDirtyTracked = isCommitRange ? [] : intake.dirtyTrackedFiles;
+  const scopedUntrackedSource = isCommitRange ? [] : intake.untrackedSourceFiles;
+
   const diffEvidence = await collectHandoffDiffEvidence({
     repoPath,
     handoffBaseName: path.basename(handoffPath),
     baseRef: opts.baseRef,
-    dirtyTrackedFiles: intake.dirtyTrackedFiles,
-    untrackedSourceFiles: intake.untrackedSourceFiles,
+    dirtyTrackedFiles: scopedDirtyTracked,
+    untrackedSourceFiles: scopedUntrackedSource,
   });
 
   const recentCommits =
@@ -1819,19 +1843,19 @@ export async function verifySemanticHandoff(
     diffEvidence.sessionHandoffDelta,
   );
 
-  const cleanEvidenceDirty = intake.dirtyTrackedFiles.filter(
+  const cleanEvidenceDirty = scopedDirtyTracked.filter(
     (f) => !isCrucibleEphemeralOrRunPath(f),
   );
-  const cleanEvidenceUntracked = intake.untrackedSourceFiles.filter(
+  const cleanEvidenceUntracked = scopedUntrackedSource.filter(
     (f) => !isCrucibleEphemeralOrRunPath(f) && !normalizeRelPath(f).startsWith('.alchm/'),
   );
 
-  const built = buildJevHandoffVerifyRequest({
+  const built = buildJevHandoffVerifyWindows({
     claims,
     evidence: {
       repo: intake.repoName,
       branch: intake.branch,
-      head_sha: intake.headSha,
+      head_sha: targetSha || intake.headSha,
       diff_scope: diffEvidence.diffScope,
       changed_files: diffEvidence.changedFiles,
       dirty_tracked_files: cleanEvidenceDirty,
@@ -1848,32 +1872,62 @@ export async function verifySemanticHandoff(
   });
 
   const runDir = await resolveSemanticRunDir(repoPath);
-  await writeSanitizedJsonFile(path.join(runDir, 'jev-request.json'), built.request);
+  const windowCount = built.windows.length;
+  await writeSanitizedJsonFile(
+    path.join(runDir, 'jev-request.json'),
+    windowCount === 1
+      ? built.windows[0].request
+      : {
+          windowCount,
+          windows: built.windows.map((w) => w.request),
+        },
+  );
+  if (windowCount > 1) {
+    await Promise.all(
+      built.windows.map((w) =>
+        writeSanitizedJsonFile(path.join(runDir, `jev-window-${w.windowIndex}-request.json`), w.request),
+      ),
+    );
+  }
 
   const endpoint =
     process.env['ALCHM_TYPESAFE_API_URL'] || 'https://api.typesafe.ai/v1/systemone';
   const startedAt = Date.now();
-  let rawResponse: unknown = null;
+  let rawResponses: unknown[] = [];
   let responseReceived = false;
 
   try {
-    const res = await fetch(endpoint, {
-      method: 'POST',
-      headers: {
-        Authorization: `Bearer ${apiKey}`,
-        'Content-Type': 'application/json',
-      },
-      body: JSON.stringify(built.request),
-      signal: AbortSignal.timeout(timeoutMs),
-    });
-    if (!res.ok) {
-      throw new Error(`TypeSafe HTTP ${res.status}`);
-    }
-    rawResponse = parseJsonUnknown(await res.text());
+    rawResponses = await Promise.all(
+      built.windows.map(async (win) => {
+        const res = await fetch(endpoint, {
+          method: 'POST',
+          headers: {
+            Authorization: `Bearer ${apiKey}`,
+            'Content-Type': 'application/json',
+          },
+          body: JSON.stringify(win.request),
+          signal: AbortSignal.timeout(timeoutMs),
+        });
+        if (!res.ok) {
+          throw new Error(`TypeSafe HTTP ${res.status} (window ${win.windowIndex})`);
+        }
+        return parseJsonUnknown(await res.text());
+      }),
+    );
     responseReceived = true;
-    await writeSanitizedJsonFile(path.join(runDir, 'jev-response.json'), rawResponse);
+    await writeSanitizedJsonFile(
+      path.join(runDir, 'jev-response.json'),
+      windowCount === 1 ? rawResponses[0] : { windowCount, windows: rawResponses },
+    );
+    if (windowCount > 1) {
+      await Promise.all(
+        rawResponses.map((resp, idx) =>
+          writeSanitizedJsonFile(path.join(runDir, `jev-window-${idx + 1}-response.json`), resp),
+        ),
+      );
+    }
 
-    const evaluated = evaluateJevHandoffVerifyResponse({ built, rawResponse });
+    const evaluated = evaluateJevHandoffVerifyMultiWindowResponses({ built, rawResponses });
     const durationMs = Date.now() - startedAt;
     const semantic: SemanticHandoffAuditArtifact = {
       verdict: evaluated.verdict,
@@ -1882,7 +1936,9 @@ export async function verifySemanticHandoff(
       durationMs,
       diffScope: diffEvidence.diffScope,
       diffTruncated: built.diffTruncated,
-      stateChars: built.stateChars,
+      stateChars: built.maxStateChars,
+      windowCount: evaluated.windowCount,
+      windowSummaries: evaluated.windowSummaries,
       blockerTags: evaluated.blockerTags,
       uncertainTags: evaluated.uncertainTags,
       defects: evaluated.defects,
@@ -1923,8 +1979,11 @@ export async function verifySemanticHandoff(
     const rawMsg = err instanceof Error ? err.message : String(err);
     const cleanMsg = sanitizeSecrets(rawMsg, 260);
     const errKind = classifyRunnerError(cleanMsg);
-    if (!responseReceived && rawResponse !== null) {
-      await writeSanitizedJsonFile(path.join(runDir, 'jev-response.json'), rawResponse);
+    if (!responseReceived && rawResponses.length > 0) {
+      await writeSanitizedJsonFile(
+        path.join(runDir, 'jev-response.json'),
+        windowCount === 1 ? rawResponses[0] : { windowCount, windows: rawResponses },
+      );
     }
     const semantic: SemanticHandoffAuditArtifact = {
       verdict: 'FAIL_CLOSED',
@@ -1933,7 +1992,8 @@ export async function verifySemanticHandoff(
       durationMs,
       diffScope: diffEvidence.diffScope,
       diffTruncated: built.diffTruncated,
-      stateChars: built.stateChars,
+      stateChars: built.maxStateChars,
+      windowCount,
       blockerTags: [],
       uncertainTags: [],
       defects: null,

@@ -152,29 +152,45 @@ export async function runCrossCheck(
     ? path.join(repoPath, '.alchm', 'runs', runId)
     : path.join(await resolveRepoCacheDir(repoPath), 'runs', runId);
 
+  const isCommitRange = Boolean(options.baseRef && options.baseRef.includes('..'));
+  const verifyBaseRef = isCommitRange && options.baseRef ? options.baseRef.split('..')[0] : options.baseRef;
+
   const [availableRunners, verifyReport] = await Promise.all([
     discoverModelRunners(),
     verifyAgainstBaseline(repoPath, {
-      baseRef: options.baseRef,
+      baseRef: verifyBaseRef,
       skipToolchain: options.skipToolchain,
       checkHandoff: false,
     }),
   ]);
 
   // Collect git diff + hard invariants XML
-  const diffRef = verifyReport.live.diffGuard.baseCommit || 'HEAD';
+  const diffRef = isCommitRange && options.baseRef
+    ? options.baseRef
+    : verifyReport.live.diffGuard.baseCommit || 'HEAD';
   const diffRes = await runSubprocess('git', ['--no-optional-locks', 'diff', diffRef], {
     cwd: repoPath,
     timeoutMs: 10_000,
   });
   const gitDiff = diffRes.exitCode === 0 ? diffRes.stdout : '';
 
-  const changedFiles = [
-    ...new Set([
-      ...verifyReport.live.intake.dirtyTrackedFiles,
-      ...verifyReport.live.intake.untrackedSourceFiles,
-    ]),
-  ];
+  const rangeChangedFiles = new Set<string>();
+  if (isCommitRange) {
+    for (const line of gitDiff.split('\n')) {
+      if (line.startsWith('+++ b/')) {
+        const rel = line.slice('+++ b/'.length).trim();
+        if (rel && rel !== '/dev/null') rangeChangedFiles.add(rel);
+      }
+    }
+  }
+  const changedFiles = isCommitRange
+    ? [...rangeChangedFiles]
+    : [
+        ...new Set([
+          ...verifyReport.live.intake.dirtyTrackedFiles,
+          ...verifyReport.live.intake.untrackedSourceFiles,
+        ]),
+      ];
   const riskAssessment = await evaluateDiffRisk({ repoPath, changedFiles, gitDiff });
 
   let verifiers: DiscoveredModelRunner[];
@@ -569,14 +585,14 @@ export async function runCrossCheck(
   if (jevRequestToPersist !== undefined) {
     await fs.writeFile(
       path.join(runDir, 'jev-request.json'),
-      `${sanitizeSecrets(JSON.stringify(jevRequestToPersist, null, 2), 250_000)}\n`,
+      `${sanitizeSecrets(JSON.stringify(jevRequestToPersist, null, 2), 750_000)}\n`,
       'utf8',
     );
   }
   if (jevResponseToPersist !== undefined) {
     await fs.writeFile(
       path.join(runDir, 'jev-response.json'),
-      `${sanitizeSecrets(JSON.stringify(jevResponseToPersist, null, 2), 250_000)}\n`,
+      `${sanitizeSecrets(JSON.stringify(jevResponseToPersist, null, 2), 750_000)}\n`,
       'utf8',
     );
   }

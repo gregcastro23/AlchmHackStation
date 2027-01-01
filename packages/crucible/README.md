@@ -32,3 +32,5 @@ export TYPESAFE_API_KEY="apikey_..."
 - `crucible crosscheck --models typesafe` — Blind Tier-1 hazard, invariant, and change-scope cascade before escalating to a Tier-2 reasoning council
 - `crucible handoff verify --semantic` — Audit `NEXT_SESSION_PROMPT.md` claims against actual git diff and verification receipts (`PASS` / `FAIL` / `ESCALATE`, fail-closed)
 - `crucible brief --semantic [--task "<intent>"]` — Two-stage 1-hop AST import/caller recall + Jev role classification (`Edit Targets`, `Contracts & Invariants`, `Verification Targets`, noise pruning, and `contextGap` detection)
+
+Large diffs on `crosscheck` and `handoff verify --semantic` are automatically split across up to 3 parallel Jev windows with a shared `all_windows_manifest` and `--base <A..B>` commit-range auditing.

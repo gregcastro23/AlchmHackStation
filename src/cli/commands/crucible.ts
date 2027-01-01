@@ -674,11 +674,11 @@ ${c.bold('Options:')}
         const tags = [...s.blockerTags, ...s.uncertainTags].join(',');
         if (verify.passed) {
           console.log(
-            `PASS handoff=${verify.version ?? 'unknown'} semantic=PASS fidelity=${s.handoffFidelity ?? 'n/a'} safe=${s.safeForBlindPickup?.toFixed(2) ?? 'n/a'} ${s.durationMs}ms`,
+            `PASS handoff=${verify.version ?? 'unknown'} semantic=PASS windows=${s.windowCount ?? 1} fidelity=${s.handoffFidelity ?? 'n/a'} safe=${s.safeForBlindPickup?.toFixed(2) ?? 'n/a'} ${s.durationMs}ms`,
           );
         } else {
           console.log(
-            `${s.verdict} handoff=${verify.version ?? 'unknown'} status=${s.executionStatus}${tags ? ` tags=${tags}` : ''}${s.diffTruncated ? ' truncated=true' : ''} ${s.durationMs}ms`,
+            `${s.verdict} handoff=${verify.version ?? 'unknown'} status=${s.executionStatus} windows=${s.windowCount ?? 1}${tags ? ` tags=${tags}` : ''}${s.diffTruncated ? ' truncated=true' : ''} ${s.durationMs}ms`,
           );
           for (const issue of verify.issues.slice(0, 5)) {
             console.log(`  - [${issue.kind}] ${issue.message}`);
@@ -703,7 +703,7 @@ ${c.bold('Options:')}
     if (verify.semantic) {
       const s = verify.semantic;
       boxLines.push(
-        `Semantic: ${s.verdict} (${s.model}, ${s.executionStatus}, ${s.durationMs}ms)`,
+        `Semantic: ${s.verdict} (${s.model}, ${s.executionStatus}, windows=${s.windowCount ?? 1}, ${s.durationMs}ms)`,
         `Scope:    ${s.diffScope} (${s.stateChars} chars${s.diffTruncated ? ', TRUNCATED' : ''})`,
       );
       if (s.handoffFidelity) {

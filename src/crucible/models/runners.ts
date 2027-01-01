@@ -19,8 +19,9 @@ import {
 } from '../fsWalk';
 import { recordProviderOutcome } from './registry';
 import {
-  buildJevDiffRequest,
-  evaluateJevSystemOneResponse,
+  JEV_MAX_WINDOWS,
+  buildJevDiffWindows,
+  evaluateJevMultiWindowDiffResponses,
 } from './jevQuestions';
 
 export class AdversarialSeparationError extends Error {
@@ -85,6 +86,7 @@ export function selectDistinctVerifiers(opts: {
 }
 
 export const MAX_BLIND_DIFF_CHARS = 72_000;
+export const MAX_JEV_MULTI_WINDOW_DIFF_CHARS = JEV_MAX_WINDOWS * MAX_BLIND_DIFF_CHARS;
 
 export function prioritizeProductionDiffBlocks(rawDiff: string): string {
   if (!rawDiff.includes('diff --git ')) return rawDiff;
@@ -115,12 +117,15 @@ export function buildBlindVerifierPayload(input: {
   // Explicitly construct ONLY allowed blind keys — any extra builderNarrative field is dropped.
   const orderedDiff = prioritizeProductionDiffBlocks(input.gitDiff);
   const gitDiffTruncated = orderedDiff.trim().length > MAX_BLIND_DIFF_CHARS;
+  const fullGitDiffTruncated = orderedDiff.trim().length > MAX_JEV_MULTI_WINDOW_DIFF_CHARS;
   return {
     repoName: input.repoName,
     baseRef: input.baseRef,
     baseCommit: input.baseCommit,
     gitDiff: sanitizeSecrets(orderedDiff, MAX_BLIND_DIFF_CHARS),
     gitDiffTruncated,
+    fullOrderedGitDiff: sanitizeSecrets(orderedDiff, MAX_JEV_MULTI_WINDOW_DIFF_CHARS),
+    fullGitDiffTruncated,
     touchedFilesContext: input.touchedFilesContext.slice(0, 12).map((item) => ({
       file: item.file,
       snippet: sanitizeSecrets(item.snippet, 3_000),
@@ -343,7 +348,8 @@ export function runHeuristicStaticReview(
   // 2. Scan added diff lines for obvious security / secret / cast regressions
   let currentFile = 'diff';
   let currentLine = 1;
-  for (const rawLine of payload.gitDiff.split('\n')) {
+  const fullDiffText = payload.fullOrderedGitDiff ?? payload.gitDiff;
+  for (const rawLine of fullDiffText.split('\n')) {
     if (rawLine.startsWith('+++ b/')) {
       currentFile = rawLine.slice('+++ b/'.length).trim();
       continue;
@@ -630,23 +636,27 @@ async function executeJevVerifierReview(
   if (!apiKey) throw new Error('TYPESAFE_API_KEY not set');
   const endpoint =
     process.env['ALCHM_TYPESAFE_API_URL'] || 'https://api.typesafe.ai/v1/systemone';
-  const built = buildJevDiffRequest(payload, runner.model);
+  const built = buildJevDiffWindows(payload, runner.model);
 
-  const res = await fetch(endpoint, {
-    method: 'POST',
-    headers: {
-      Authorization: `Bearer ${apiKey}`,
-      'Content-Type': 'application/json',
-    },
-    body: JSON.stringify(built.request),
-    signal: AbortSignal.timeout(runner.timeoutMs),
-  });
-  if (!res.ok) throw new Error(`TypeSafe HTTP ${res.status}`);
-  const parsed = parseJsonUnknown(await res.text());
+  const rawResponses = await Promise.all(
+    built.windows.map(async (win) => {
+      const res = await fetch(endpoint, {
+        method: 'POST',
+        headers: {
+          Authorization: `Bearer ${apiKey}`,
+          'Content-Type': 'application/json',
+        },
+        body: JSON.stringify(win.request),
+        signal: AbortSignal.timeout(runner.timeoutMs),
+      });
+      if (!res.ok) throw new Error(`TypeSafe HTTP ${res.status} (window ${win.windowIndex})`);
+      return parseJsonUnknown(await res.text());
+    }),
+  );
   const durationMs = Date.now() - startedAt;
-  return evaluateJevSystemOneResponse({
+  return evaluateJevMultiWindowDiffResponses({
     built,
-    rawResponse: parsed,
+    rawResponses,
     runnerId: runner.id,
     durationMs,
   });

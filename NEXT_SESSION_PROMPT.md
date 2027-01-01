@@ -1,8 +1,8 @@
-<session_handoff version="2.6.0" date="2026-12-31" engine="alchm-crucible">
+<session_handoff version="2.7.0" date="2027-01-01" engine="alchm-crucible">
 
   <metadata>
     <repository>AlchmHackStation</repository>
-    <base_branch commit="8c1f6e567d159327e17232aff0f7d9d91ee77a03">main</base_branch>
+    <base_branch commit="e0fd9e1f8840aadf2cdcddb05548730ab77cb058">main</base_branch>
     <baseline_seal sha256="8cb39f844af6d3c19d580497ccde3b10241d9e74c953af3ffb955bd9793f6651" health="66" />
     <hardware_profile>Apple Silicon / 16 GB Unified Memory</hardware_profile>
     <runtime_policy>Bun-strict (bun run ..., bunx ..., bun --bun run dev). Never invoke npm or npx. Ports monitored: 3000 5173 5175 8080 8899.</runtime_policy>
@@ -44,13 +44,12 @@
       <item>Added Offline Test #32 in scripts/test_crucible_engine.ts covering PASS + redaction/artifacts + CLI exit 0, overclaim FAIL + exit 1, undisclosed scope drift FAIL, uncertain-band ESCALATE, &gt;58k-char space-separated diff truncation ESCALATE, HTTP 500 fail-closed, HTTP 200 malformed payload fail-closed, missing key fail-closed, unignored .alchm/runs/** exclusion, multi-step working_tree_vs_HEAD~1 and HEAD~2..HEAD diff widening, and tampered baseline_seal deterministic short-circuit (0 HTTP hits).</item>
       <item>Verified locally: bun run build:crucible-pkg (376 KB Node 22+ &amp; Bun clean), bun run test:crucible (32/32 passed), bun run lint (0 errors, 67 baseline warnings), bun run build (tsc -b &amp;&amp; vite build succeeded in 353ms), and alchm check --agent (PASS health=67 seal=8cb39f84 diff=0 warn=67(0 new)).</item>
     </track>
-    <track id="crucible-v0.2.0-semantic-brief" name="Direction 2: Semantic Context Ranking &amp; @alchm/crucible v0.2.0">
-      <item>Added BriefCandidateRole, SemanticBriefBucket, SemanticBriefExecutionStatus, BriefTaskIntentSource, BriefCandidateCard, RankedBriefCandidate, SemanticBriefRankingArtifact, and optional TaskBriefResult.semantic in src/crucible/types.ts.</item>
-      <item>Updated src/crucible/models/jevQuestions.ts with DiffTruncationKind (prod_diff_truncated vs test_diff_truncated) on handoff verify, plus buildJevBriefRankingRequest() (16 named state.candidates.c01..c16 structural cards + 17 parallel questions capped at 28,000 chars) and evaluateJevBriefRankingResponse() (utility=1.00*p_edit+0.85*p_contract+0.65*p_test, p_noise&gt;=0.60 pruning, dual contextGap guard).</item>
-      <item>Implemented compileSemanticTaskBrief() in src/crucible/brief.ts with explicit --task/positional query or NEXT_SESSION_PROMPT.md/working-tree fallback, .alchm/**/lockfile/dist exclusion, AST export &amp; relative/@/ import extraction, 1-hop import/caller/test expansion, sanitized jev-request.json/jev-response.json/ranking.json artifacts, &lt;task_brief mode=semantic&gt; XML omitting pruned noise, and fail-closed error handling.</item>
-      <item>Wired --semantic on `alchm brief` in src/cli/commands/crucible.ts with updated help text, compact --agent output, and box summary.</item>
-      <item>Added Offline Test #33 (and prod/test truncation assertions in Test #32) in scripts/test_crucible_engine.ts covering keyword-trap pruning, 1-hop contract elevation, XML/hotspot noise omission, secret scrubbing, --task override &amp; handoff_objective fallback, contextGap, HTTP 500/malformed/missing-key/no-intent fail-closed, and .alchm/runs/** exclusion.</item>
-      <item>Bumped @alchm/crucible to 0.2.0 in packages/crucible/package.json and src/crucible/diagnose.ts, updated packages/crucible/README.md with TYPESAFE_API_KEY and all 3 Tier-1 semantic commands, and verified 33/33 tests, 0 ESLint errors (67 baseline warnings), clean Vite/package builds, and alchm check --agent PASS.</item>
+    <track id="crucible-v0.2.0-semantic-brief" name="Direction 2, Multi-Window Jev 1.16 Chunking &amp; @alchm/crucible v0.2.0">
+      <item>Added semantic brief types, JevDiffManifestEntry, SemanticHandoffWindowSummary, and optional BlindVerifierPayload.fullOrderedGitDiff/fullGitDiffTruncated and SemanticHandoffAuditArtifact.windowCount/windowSummaries in src/crucible/types.ts.</item>
+      <item>Implemented Direction 2 `alchm brief --semantic [--task &quot;&lt;intent&gt;&quot;]` in src/crucible/brief.ts and src/cli/commands/crucible.ts with 1-hop AST import/caller recall, 16-candidate Jev 4-way role classification, noise pruning (p_noise&gt;=0.60), dual contextGap guard, and &lt;task_brief mode=semantic&gt; XML omitting pruned noise (Test #33).</item>
+      <item>Implemented Multi-Window Jev 1.16 Diff Chunking (JEV_MAX_WINDOWS=3) in src/crucible/models/jevQuestions.ts: sub-file @@ hunk splitting with preserved file headers, global all_windows_manifest (in_windows, +/- line counts, touched_symbols), manifest-aware multi-window fidelity/safety criteria, worst-case max_w/min_w aggregation, and prod_diff_truncated/test_diff_truncated overflow diagnostics.</item>
+      <item>Wired concurrent Promise.all execution and --base A..B commit-range auditing across src/crucible/models/runners.ts (including full-diff runHeuristicStaticReview), src/crucible/crosscheck.ts (750 KB artifact caps), src/crucible/receipt.ts (readCleanReceiptForCommit), src/crucible/handoff.ts (clean_head receipt lookup for target commit B + per-window artifacts), and src/cli/commands/crucible.ts (Test #34).</item>
+      <item>Bumped @alchm/crucible to 0.2.0 in packages/crucible/package.json and src/crucible/diagnose.ts, updated packages/crucible/README.md with TYPESAFE_API_KEY, all 3 semantic commands, multi-window chunking, and --base A..B notes, and verified 34/34 tests, 0 ESLint errors (67 baseline warnings), clean Vite/package builds, and alchm check --agent PASS.</item>
     </track>
   </completed_state>
 

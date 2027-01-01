@@ -215,6 +215,35 @@ export async function readMatchingReceipt(
   return candidate;
 }
 
+export async function readCleanReceiptForCommit(
+  rawRepoPath: string,
+  commitSha: string,
+  baselineSeal: string,
+): Promise<VerifyReceiptRecord | null> {
+  const cleanSha = commitSha.trim();
+  if (!cleanSha) return null;
+  const store = await readReceiptStore(path.resolve(rawRepoPath));
+  const candidate = store.cleanHead;
+  if (!candidate) return null;
+  if (candidate.treeKind !== 'clean_head') return null;
+  if (candidate.headSha !== cleanSha) return null;
+  if (candidate.baselineSeal !== baselineSeal) return null;
+
+  const emptySha = computeSha256Hex('');
+  const expectedTreeHash = computeSha256Hex(
+    canonicalizeJson({
+      headSha: cleanSha,
+      worktreeDiffSha256: emptySha,
+      stagedDiffSha256: emptySha,
+      untrackedContentSha256: emptySha,
+      baselineSeal,
+      treeKind: 'clean_head',
+    }),
+  );
+  if (candidate.treeHash !== expectedTreeHash) return null;
+  return candidate;
+}
+
 export async function writeVerifyReceipt(
   repoPath: string,
   record: VerifyReceiptRecord,

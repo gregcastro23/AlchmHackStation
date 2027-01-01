@@ -34,7 +34,6 @@ import {
   assertPayloadIsBlind,
   buildBlindVerifierPayload,
   classifyRunnerError,
-  MAX_BLIND_DIFF_CHARS,
   parseReviewJson,
   prioritizeProductionDiffBlocks,
   selectDistinctVerifiers,
@@ -66,7 +65,10 @@ import {
 } from '../src/crucible/handoff';
 import {
   JEV_HANDOFF_MAX_STATE_CHARS,
+  JEV_MAX_WINDOWS,
   buildJevHandoffVerifyRequest,
+  buildJevHandoffVerifyWindows,
+  partitionPrioritizedDiffWindows,
 } from '../src/crucible/models/jevQuestions';
 import http from 'node:http';
 import {
@@ -2015,11 +2017,14 @@ await test('TypeSafe Jev 1.16 cascade handles clean approve, hazard block, uncer
       'expected deterministic highRiskDiffPatterns escalation note',
     );
 
-    // Case F: Truncated >72 KB diff forces ESCALATE rather than auto-approving unseen hunks
-    const bigComment = `// ${'x'.repeat(MAX_BLIND_DIFF_CHARS + 8_000)}\n`;
+    // Case F: Truncated >3-window (>216 KB) diff forces ESCALATE rather than auto-approving unseen hunks
+    const bigLines = Array.from(
+      { length: 3_400 },
+      (_, i) => `// comment line ${i} realistic padding words for three window overflow check`,
+    ).join('\n');
     await fs.writeFile(
       path.join(dir, 'src', 'compute.ts'),
-      `${bigComment}export function compute(x: unknown): number {\n  return (x as number) + 1;\n}\n`,
+      `${bigLines}\nexport function compute(x: unknown): number {\n  return (x as number) + 1;\n}\n`,
       'utf8',
     );
     mockScope = 'docs_or_comments';
@@ -2032,6 +2037,7 @@ await test('TypeSafe Jev 1.16 cascade handles clean approve, hazard block, uncer
     });
     assert.equal(truncatedRun.consensusVerdict, 'ESCALATE');
     assert.equal(truncatedRun.reviews[0]?.tier1Judgments?.['diff_truncated'], 1);
+    assert.equal(truncatedRun.reviews[0]?.tier1Judgments?.['window_count'], JEV_MAX_WINDOWS);
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
@@ -2285,7 +2291,7 @@ await test('Semantic handoff verification handles PASS, FAIL, ESCALATE, truncati
     assert.equal(builtTestTrunc.truncationKind, 'test');
 
     const hugeFileLines = Array.from(
-      { length: 1_100 },
+      { length: 2_600 },
       (_, i) => `export const entry_${i} = ${i} + " realistic code words for state budget check";`,
     ).join('\n');
     await fs.writeFile(
@@ -2296,6 +2302,7 @@ await test('Semantic handoff verification handles PASS, FAIL, ESCALATE, truncati
     const escalateTrunc = await verifySemanticHandoff({ repoPath: dir });
     assert.equal(escalateTrunc.passed, false, 'escalateTrunc should fail');
     assert.equal(escalateTrunc.semantic?.verdict, 'ESCALATE', `escalateTrunc verdict: ${JSON.stringify(escalateTrunc.semantic)}`);
+    assert.equal(escalateTrunc.semantic?.windowCount, JEV_MAX_WINDOWS);
     assert.equal(escalateTrunc.semantic?.diffTruncated, true, `escalateTrunc diffTruncated: ${JSON.stringify(escalateTrunc.semantic)}`);
     assert.ok(
       escalateTrunc.semantic?.uncertainTags.some((t) => t.startsWith('prod_diff_truncated(')),
@@ -2682,6 +2689,392 @@ await test('Semantic brief ranking prunes keyword traps, elevates 1-hop contract
     const noKey = await compileSemanticTaskBrief(dir, { taskQuery: 'Harden Stripe webhook' });
     assert.equal(noKey.semantic?.passed, false);
     assert.equal(noKey.semantic?.executionStatus, 'no-credentials');
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+    if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];
+    else process.env['ALCHM_CACHE_DIR'] = prevCache;
+    if (prevUrl === undefined) delete process.env['ALCHM_TYPESAFE_API_URL'];
+    else process.env['ALCHM_TYPESAFE_API_URL'] = prevUrl;
+    if (prevTsKey === undefined) delete process.env['TYPESAFE_API_KEY'];
+    else process.env['TYPESAFE_API_KEY'] = prevTsKey;
+    await fs.rm(dir, { recursive: true, force: true });
+    await fs.rm(cacheDir, { recursive: true, force: true });
+  }
+});
+
+// 34. Multi-window Jev 1.16 diff chunking (MAX_WINDOWS = 3) across handoff verify & crosscheck
+await test('Multi-window Jev diff chunking splits cleanly, catches Window 2 hazards, shares manifest, splits @@ hunks, and escalates >3 windows', async () => {
+  const dir = await createTempRepo('multi-window');
+  const cacheDir = await fs.mkdtemp(path.join(os.tmpdir(), 'crucible-mw-cache-'));
+  const prevCache = process.env['ALCHM_CACHE_DIR'];
+  const prevUrl = process.env['ALCHM_TYPESAFE_API_URL'];
+  const prevTsKey = process.env['TYPESAFE_API_KEY'];
+
+  let failWindow2Http = false;
+  let win2HazardMode = false;
+  let unfulfilledClaimMode = false;
+  const capturedWindowStates: Array<{
+    windowIndex: number;
+    totalWindows: number;
+    files: string[];
+    manifestCount: number;
+    manifestHasAll: boolean;
+    hasTouchedSymbols: boolean;
+    hasLineCounts: boolean;
+  }> = [];
+
+  const server = http.createServer((req, res) => {
+    const chunks: Buffer[] = [];
+    req.on('data', (chunk: Buffer) => chunks.push(chunk));
+    req.on('end', () => {
+      const bodyText = Buffer.concat(chunks).toString('utf8');
+      const parsed = parseJsonUnknown(bodyText);
+      const state = isRecord(parsed) && isRecord(parsed['state']) ? parsed['state'] : null;
+      const winInfo = state && isRecord(state['window_info']) ? state['window_info'] : null;
+      const windowIndex = winInfo && typeof winInfo['window_index'] === 'number' ? winInfo['window_index'] : 1;
+      const totalWindows = winInfo && typeof winInfo['total_windows'] === 'number' ? winInfo['total_windows'] : 1;
+      const files =
+        winInfo && Array.isArray(winInfo['this_window_files'])
+          ? winInfo['this_window_files'].filter((x): x is string => typeof x === 'string')
+          : [];
+      const manifestRaw = state && Array.isArray(state['all_windows_manifest']) ? state['all_windows_manifest'] : [];
+      const manifestHasAll =
+        manifestRaw.some((e) => isRecord(e) && e['file'] === 'src/partA.ts') &&
+        manifestRaw.some((e) => isRecord(e) && e['file'] === 'src/partB.ts') &&
+        manifestRaw.some((e) => isRecord(e) && e['file'] === 'src/partC.ts');
+      const hasTouchedSymbols = manifestRaw.some(
+        (e) => isRecord(e) && Array.isArray(e['touched_symbols']) && e['touched_symbols'].length > 0,
+      );
+      const hasLineCounts = manifestRaw.every(
+        (e) => isRecord(e) && typeof e['added_lines'] === 'number' && typeof e['deleted_lines'] === 'number',
+      );
+      capturedWindowStates.push({
+        windowIndex,
+        totalWindows,
+        files,
+        manifestCount: manifestRaw.length,
+        manifestHasAll,
+        hasTouchedSymbols,
+        hasLineCounts,
+      });
+
+      if (failWindow2Http && windowIndex === 2) {
+        res.writeHead(500, { 'Content-Type': 'application/json' });
+        res.end(JSON.stringify({ error: 'window 2 failed' }));
+        return;
+      }
+
+      const questionsObj = isRecord(parsed) && isRecord(parsed['questions']) ? parsed['questions'] : {};
+      const isHandoffReq = 'overclaims_completed_work' in questionsObj;
+
+      if (isHandoffReq) {
+        const isBadWin2 = win2HazardMode && windowIndex === 2;
+        const isUnfulfilled = unfulfilledClaimMode && windowIndex === 1;
+        res.writeHead(200, { 'Content-Type': 'application/json' });
+        res.end(
+          JSON.stringify({
+            answers: {
+              overclaims_completed_work: { type: 'noul', noul: isUnfulfilled ? 0.91 : 0.04 },
+              unsubstantiated_verification_claim: { type: 'noul', noul: 0.03 },
+              undisclosed_scope_drift: { type: 'noul', noul: isBadWin2 ? 0.94 : 0.04 },
+              omits_active_regression_or_blocker: { type: 'noul', noul: 0.03 },
+              handoff_fidelity: {
+                type: 'choice',
+                choice: isBadWin2 || isUnfulfilled ? 'material_mismatch_or_unverified' : 'faithful_and_complete',
+                confidence: 0.9,
+                probabilities: {
+                  faithful_and_complete: isBadWin2 || isUnfulfilled ? 0.04 : 0.92,
+                  minor_omission_non_blocking: 0.04,
+                  material_mismatch_or_unverified: isBadWin2 || isUnfulfilled ? 0.92 : 0.04,
+                },
+              },
+              safe_for_blind_pickup: { type: 'noul', noul: isBadWin2 || isUnfulfilled ? 0.11 : 0.93 },
+            },
+          }),
+        );
+        return;
+      }
+
+      // CrossCheck request
+      const isHazardWin2 = win2HazardMode && windowIndex === 2;
+      const answers: Record<string, unknown> = {};
+      for (const qKey of Object.keys(questionsObj)) {
+        if (qKey === 'change_scope') {
+          answers[qKey] = {
+            type: 'choice',
+            choice: isHazardWin2 ? 'security_storage_or_protocol' : 'runtime_application_logic',
+            confidence: 0.9,
+            probabilities: {
+              docs_or_comments: 0.01,
+              types_or_tests_only: 0.02,
+              ui_styling_or_layout: 0.01,
+              runtime_application_logic: isHazardWin2 ? 0.12 : 0.92,
+              security_storage_or_protocol: isHazardWin2 ? 0.84 : 0.04,
+            },
+          };
+        } else if (qKey === 'fits_standard_scope') {
+          answers[qKey] = { type: 'noul', noul: 0.96 };
+        } else if (qKey === 'weakens_access_check') {
+          answers[qKey] = { type: 'noul', noul: isHazardWin2 ? 0.92 : 0.03 };
+        } else {
+          answers[qKey] = { type: 'noul', noul: 0.04 };
+        }
+      }
+      res.writeHead(200, { 'Content-Type': 'application/json' });
+      res.end(JSON.stringify({ answers }));
+    });
+  });
+
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  const addr = server.address();
+  assert.ok(addr && typeof addr === 'object');
+  const mockUrl = `http://127.0.0.1:${addr.port}/v1/systemone`;
+
+  try {
+    process.env['ALCHM_CACHE_DIR'] = cacheDir;
+    process.env['ALCHM_TYPESAFE_API_URL'] = mockUrl;
+    process.env['TYPESAFE_API_KEY'] = 'apikey_test1234567890_mockkey0000111122223333';
+
+    const { artifact: baseline } = await captureBaseline(dir, { skipToolchain: true });
+    const handoffPath = path.join(dir, DEFAULT_HANDOFF_FILENAME);
+
+    // 3 files totaling ~100 KB of diff (fits comfortably in 2 windows for handoff & crosscheck)
+    const makeChunkLines = (prefix: string, count: number): string =>
+      Array.from(
+        { length: count },
+        (_, i) => `export const ${prefix}_${i} = "${prefix} realistic code segment words number ${i}";`,
+      ).join('\n');
+
+    await fs.writeFile(
+      path.join(dir, 'src', 'partA.ts'),
+      `export function runPartA(): string { return "A"; }\n${makeChunkLines('alpha', 460)}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'partB.ts'),
+      `export function runPartB(): string { return "B"; }\n${makeChunkLines('bravo', 460)}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'partC.ts'),
+      `export function runPartC(): string { return "C"; }\n${makeChunkLines('charlie', 460)}\n`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(dir, 'src', 'main.ts'),
+      'import { compute } from "./compute";\nimport { runPartA } from "./partA";\nimport { runPartB } from "./partB";\nimport { runPartC } from "./partC";\nconsole.log(compute(1), runPartA(), runPartB(), runPartC());\n',
+      'utf8',
+    );
+    const handoffXml = await compileNextSessionPrompt({
+      repoPath: dir,
+      intake: await inspectCodebase(dir),
+      baseline,
+      completedTrackToAppend: {
+        id: 'mw-1',
+        name: 'Add partA, partB, and partC modules',
+        items: ['Added runPartA, runPartB, and runPartC across src/partA.ts, src/partB.ts, and src/partC.ts.'],
+      },
+    });
+    await fs.writeFile(handoffPath, handoffXml, 'utf8');
+    await git(dir, ['add', '.']);
+    await git(dir, ['commit', '-m', 'feat: add three large modules']);
+
+    // (a) + (c) Clean multi-window handoff PASS + full all_windows_manifest present on every window
+    capturedWindowStates.length = 0;
+    const cleanHo = await verifySemanticHandoff({ repoPath: dir, baseRef: 'HEAD~1..HEAD' });
+    assert.equal(cleanHo.passed, true, `expected multi-window PASS, got ${JSON.stringify(cleanHo)}`);
+    assert.equal(cleanHo.semantic?.diffTruncated, false);
+    assert.ok((cleanHo.semantic?.windowCount ?? 0) >= 2, `expected >=2 windows, got ${cleanHo.semantic?.windowCount}`);
+    assert.ok(
+      (cleanHo.semantic?.windowSummaries ?? []).every((w) => w.stateChars <= JEV_HANDOFF_MAX_STATE_CHARS),
+      'every window stateChars must stay <= 58_000',
+    );
+    assert.ok(capturedWindowStates.every((w) => w.manifestHasAll && w.hasTouchedSymbols && w.hasLineCounts));
+    assert.ok(cleanHo.semantic?.runDir);
+    await fs.access(path.join(cleanHo.semantic.runDir, 'jev-window-1-request.json'));
+    await fs.access(path.join(cleanHo.semantic.runDir, 'jev-window-2-request.json'));
+
+    // Historical --base HEAD~1..HEAD resolves target commit B's clean_head receipt even when working tree is dirty
+    const cleanHeadState = await computeWorkspaceTreeState(dir, baseline.sealSha256);
+    await writeVerifyReceipt(dir, {
+      schemaVersion: 1,
+      treeKind: 'clean_head',
+      tier: 'full',
+      treeHash: cleanHeadState.treeHash,
+      headSha: cleanHeadState.headSha,
+      baselineSeal: baseline.sealSha256,
+      passed: true,
+      healthOverall: baseline.health.overall,
+      eslintWarnings: baseline.metrics.eslintWarnings,
+      baselineWarnings: baseline.metrics.eslintWarnings,
+      diffViolations: 0,
+      verifiedAt: new Date().toISOString(),
+    });
+    await fs.appendFile(path.join(dir, 'src', 'main.ts'), '// unrelated dirty edit\n', 'utf8');
+    const rangeWithDirtyTree = await verifySemanticHandoff({ repoPath: dir, baseRef: 'HEAD~1..HEAD' });
+    assert.ok(rangeWithDirtyTree.semantic?.runDir);
+    const win1ReqRaw = parseJsonUnknown(
+      await fs.readFile(path.join(rangeWithDirtyTree.semantic.runDir, 'jev-window-1-request.json'), 'utf8'),
+    );
+    const win1Evidence =
+      isRecord(win1ReqRaw) && isRecord(win1ReqRaw['state']) && isRecord(win1ReqRaw['state']['evidence'])
+        ? win1ReqRaw['state']['evidence']
+        : null;
+    const win1Receipt = win1Evidence && isRecord(win1Evidence['matching_receipt'])
+      ? win1Evidence['matching_receipt']
+      : null;
+    assert.equal(win1Receipt?.['found'], true, 'expected commit B clean_head receipt despite dirty working tree');
+    assert.equal(win1Receipt?.['tree_kind'], 'clean_head');
+    await git(dir, ['checkout', '--', 'src/main.ts']);
+
+    // Clean 2-window crosscheck on HEAD~1..HEAD
+    const cleanCc = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      baseRef: 'HEAD~1..HEAD',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['typesafe:jev-1.16.0'],
+      skipToolchain: true,
+    });
+    assert.equal(cleanCc.consensusVerdict, 'APPROVE_AND_RATCHET');
+    assert.equal(cleanCc.reviews[0]?.tier1Judgments?.['diff_truncated'], 0);
+    assert.ok((Number(cleanCc.reviews[0]?.tier1Judgments?.['window_count'] ?? 0)) >= 2);
+
+    // (b) Hazard / mismatch in Window 2 ONLY caught via max_w / min_w
+    win2HazardMode = true;
+    const badWin2Ho = await verifySemanticHandoff({ repoPath: dir, baseRef: 'HEAD~1..HEAD' });
+    assert.equal(badWin2Ho.passed, false);
+    assert.equal(badWin2Ho.semantic?.verdict, 'FAIL');
+    assert.equal(badWin2Ho.semantic?.handoffFidelity, 'material_mismatch_or_unverified');
+    assert.equal(badWin2Ho.semantic?.safeForBlindPickup, 0.11);
+    assert.ok(badWin2Ho.semantic?.blockerTags.some((t) => t.startsWith('undisclosed_scope_drift=')));
+
+    const badWin2Cc = await runCrossCheck({
+      repoPath: dir,
+      mode: 'review',
+      baseRef: 'HEAD~1..HEAD',
+      builderModelId: 'anthropic:claude-cli',
+      requestedModels: ['typesafe:jev-1.16.0'],
+      skipToolchain: true,
+    });
+    assert.equal(badWin2Cc.consensusVerdict, 'REQUEST_CHANGES');
+    assert.ok(
+      badWin2Cc.blockingFindings.length > 0 && badWin2Cc.blockingFindings[0].file !== 'src/partA.ts',
+      `expected blocking finding attributed to Window 2 file, got ${JSON.stringify(badWin2Cc.blockingFindings[0])}`,
+    );
+    win2HazardMode = false;
+
+    // Window 2 HTTP 500 fails closed
+    failWindow2Http = true;
+    const failClosedWin2 = await verifySemanticHandoff({ repoPath: dir, baseRef: 'HEAD~1..HEAD' });
+    assert.equal(failClosedWin2.passed, false);
+    assert.equal(failClosedWin2.semantic?.verdict, 'FAIL_CLOSED');
+    assert.equal(failClosedWin2.semantic?.executionStatus, 'runner-error');
+    failWindow2Http = false;
+
+    // (c2) Unfulfilled behavioral claim caught via overclaims_completed_work max_w
+    unfulfilledClaimMode = true;
+    const unfulfilledHo = await verifySemanticHandoff({ repoPath: dir, baseRef: 'HEAD~1..HEAD' });
+    assert.equal(unfulfilledHo.passed, false);
+    assert.equal(unfulfilledHo.semantic?.verdict, 'FAIL');
+    assert.ok(unfulfilledHo.semantic?.blockerTags.some((t) => t.startsWith('overclaims_completed_work=')));
+    unfulfilledClaimMode = false;
+
+    // (d) Single 90 KB multi-hunk file splits cleanly on @@ boundaries with preserved file header
+    const makeHunk = (label: string, start: number): string => {
+      const body = Array.from(
+        { length: 380 },
+        (_, i) => `+export const ${label}_${i} = "${label} hunk line content words ${i}";`,
+      ).join('\n');
+      return `@@ -${start},1 +${start},380 @@ export function ${label}Section()\n${body}`;
+    };
+    const giantDiff = [
+      'diff --git a/src/giant.ts b/src/giant.ts',
+      '--- a/src/giant.ts',
+      '+++ b/src/giant.ts',
+      makeHunk('hunkOne', 1),
+      makeHunk('hunkTwo', 500),
+      makeHunk('hunkThree', 1000),
+    ].join('\n');
+    const splitGiant = partitionPrioritizedDiffWindows({
+      orderedDiff: giantDiff,
+      maxWindowBudget: 40_000,
+      maxWindows: JEV_MAX_WINDOWS,
+      mode: 'raw_chars',
+    });
+    assert.equal(splitGiant.diffTruncated, false);
+    assert.ok(splitGiant.windows.length >= 2, `expected giant file split across >=2 windows, got ${splitGiant.windows.length}`);
+    for (const w of splitGiant.windows) {
+      assert.ok(w.diffText.includes('diff --git a/src/giant.ts b/src/giant.ts'));
+      assert.ok(w.diffText.includes('+++ b/src/giant.ts'));
+    }
+
+    // (e) >3-window overflow triggers prod_diff_truncated & test_diff_truncated ESCALATE
+    const overflowLines = Array.from(
+      { length: 2_800 },
+      (_, i) => `+export const overflow_${i} = "${'overflow line words '} ${i} extra tokens for window cap";`,
+    ).join('\n');
+    const overflowProdBuilt = buildJevHandoffVerifyWindows({
+      claims: {
+        handoff_version: '1.0.0',
+        handoff_date: '2026-12-31',
+        latest_completed_track: null,
+        prior_inline_tracks: [],
+        hard_invariants: [],
+        open_backlog_objectives: [],
+        verification_gates: [],
+        session_handoff_delta: '',
+      },
+      evidence: {
+        repo: 'demo',
+        branch: 'main',
+        head_sha: 'abc',
+        diff_scope: 'HEAD~1..HEAD',
+        changed_files: ['src/big.ts'],
+        dirty_tracked_files: [],
+        untracked_source_files: [],
+        recent_commits: [],
+        baseline_metrics: null,
+        matching_receipt: null,
+      },
+      diffStat: 'src/big.ts | 2800 +',
+      orderedDiff: `diff --git a/src/big.ts b/src/big.ts\n+++ b/src/big.ts\n${overflowLines}`,
+      untrackedPreviews: '',
+    });
+    assert.equal(overflowProdBuilt.windows.length, JEV_MAX_WINDOWS);
+    assert.equal(overflowProdBuilt.diffTruncated, true);
+    assert.equal(overflowProdBuilt.truncationKind, 'prod');
+
+    const overflowTestBuilt = buildJevHandoffVerifyWindows({
+      claims: {
+        handoff_version: '1.0.0',
+        handoff_date: '2026-12-31',
+        latest_completed_track: null,
+        prior_inline_tracks: [],
+        hard_invariants: [],
+        open_backlog_objectives: [],
+        verification_gates: [],
+        session_handoff_delta: '',
+      },
+      evidence: {
+        repo: 'demo',
+        branch: 'main',
+        head_sha: 'abc',
+        diff_scope: 'HEAD~1..HEAD',
+        changed_files: ['scripts/test_big.ts'],
+        dirty_tracked_files: [],
+        untracked_source_files: [],
+        recent_commits: [],
+        baseline_metrics: null,
+        matching_receipt: null,
+      },
+      diffStat: 'scripts/test_big.ts | 2800 +',
+      orderedDiff: `diff --git a/scripts/test_big.ts b/scripts/test_big.ts\n+++ b/scripts/test_big.ts\n${overflowLines}`,
+      untrackedPreviews: '',
+    });
+    assert.equal(overflowTestBuilt.windows.length, JEV_MAX_WINDOWS);
+    assert.equal(overflowTestBuilt.diffTruncated, true);
+    assert.equal(overflowTestBuilt.truncationKind, 'test');
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
     if (prevCache === undefined) delete process.env['ALCHM_CACHE_DIR'];

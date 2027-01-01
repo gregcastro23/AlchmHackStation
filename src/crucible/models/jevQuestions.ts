@@ -6,10 +6,12 @@ import type {
   BriefCandidateRole,
   CrucibleSeverity,
   HandoffFidelityChoice,
+  JevDiffManifestEntry,
   RankedBriefCandidate,
   ReviewVerdict,
   SemanticHandoffDefectProbabilities,
   SemanticHandoffVerdict,
+  SemanticHandoffWindowSummary,
 } from '../types';
 import {
   getNumber,
@@ -21,6 +23,7 @@ import {
 
 export const JEV_DEFAULT_MODEL = 'jev-1.16.0';
 export const JEV_MAX_DIFF_CHARS = 72_000;
+export const JEV_MAX_WINDOWS = 3;
 export const JEV_HANDOFF_MAX_STATE_CHARS = 58_000;
 export const JEV_BRIEF_MAX_CANDIDATES = 16;
 export const JEV_BRIEF_MAX_STATE_CHARS = 28_000;
@@ -45,11 +48,19 @@ export interface JevChoiceQuestion {
 
 export type JevQuestion = JevNoulQuestion | JevChoiceQuestion;
 
+export interface JevWindowInfo {
+  window_index: number;
+  total_windows: number;
+  this_window_files: string[];
+}
+
 export interface JevSystemOneRequest {
   model: string;
   state: {
     repo: string;
     changed_files: string[];
+    window_info?: JevWindowInfo;
+    all_windows_manifest?: JevDiffManifestEntry[];
     diff_hunks: string;
   };
   questions: Record<string, JevQuestion>;
@@ -478,6 +489,8 @@ export interface JevHandoffSystemOneRequest {
     evidence: JevHandoffWorkspaceEvidence;
     diff_stat: string;
     untracked_source_previews: string;
+    window_info?: JevWindowInfo;
+    all_windows_manifest?: JevDiffManifestEntry[];
     prioritized_diff_hunks: string;
   };
   questions: Record<string, JevQuestion>;
@@ -1193,5 +1206,1129 @@ export function evaluateJevBriefRankingResponse(opts: {
     prunedNoise,
     survivingCount,
     prunedCount: prunedNoise.length,
+  };
+}
+
+// ---- Multi-Window Jev 1.16 Diff Partitioning & Aggregation (MAX_WINDOWS = 3) ----
+
+export interface PartitionedDiffWindow {
+  windowIndex: number;
+  diffText: string;
+  files: string[];
+}
+
+export interface PartitionedDiffResult {
+  windows: PartitionedDiffWindow[];
+  allWindowsManifest: JevDiffManifestEntry[];
+  diffTruncated: boolean;
+  truncationKind: DiffTruncationKind;
+  totalDiffChars: number;
+  includedDiffChars: number;
+}
+
+function measureDiffCost(text: string, mode: 'raw_chars' | 'json_encoded'): number {
+  return mode === 'json_encoded' ? JSON.stringify(text).length - 2 : text.length;
+}
+
+function extractManifestFilePath(block: string): string {
+  const plusMatch = /^\+\+\+\s+b\/(.+)$/m.exec(block);
+  if (plusMatch && plusMatch[1].trim() !== '/dev/null') return plusMatch[1].trim();
+  const minusMatch = /^---\s+a\/(.+)$/m.exec(block);
+  if (minusMatch && minusMatch[1].trim() !== '/dev/null') return minusMatch[1].trim();
+  const headerMatch = /^diff --git a\/(.+?) b\/(.+)$/m.exec(block);
+  if (headerMatch) return headerMatch[2].trim();
+  return '';
+}
+
+function buildManifestEntryForBlock(file: string, block: string): JevDiffManifestEntry {
+  let addedLines = 0;
+  let deletedLines = 0;
+  const symbolSet = new Set<string>();
+  const symDeclRe =
+    /^[+-]\s*(?:export\s+)?(?:default\s+)?(?:async\s+)?(?:function|class|interface|type|enum|const|pub(?:\([^)]*\))?\s+fn|def)\s+([A-Za-z_][A-Za-z0-9_]*)/;
+
+  for (const line of block.split('\n')) {
+    if (line.startsWith('+') && !line.startsWith('+++ ')) {
+      addedLines += 1;
+    } else if (line.startsWith('-') && !line.startsWith('--- ')) {
+      deletedLines += 1;
+    }
+    if (symbolSet.size < 8) {
+      if (line.startsWith('@@ ')) {
+        const ctxIdx = line.indexOf('@@', 3);
+        if (ctxIdx !== -1) {
+          const ctx = line.slice(ctxIdx + 2).trim();
+          if (ctx) symbolSet.add(sanitizeText(ctx, 80));
+        }
+      } else {
+        const dm = symDeclRe.exec(line);
+        if (dm) symbolSet.add(sanitizeText(dm[1], 80));
+      }
+    }
+  }
+
+  return {
+    file: sanitizeText(file || 'diff', 200),
+    in_windows: [],
+    added_lines: addedLines,
+    deleted_lines: deletedLines,
+    touched_symbols: [...symbolSet].slice(0, 8),
+  };
+}
+
+function splitOversizedHunkLines(
+  fileHeader: string,
+  hunkText: string,
+  maxWindowBudget: number,
+  mode: 'raw_chars' | 'json_encoded',
+): string[] {
+  const contPrefix = `${fileHeader}@@ -1,1 +1,1 @@ (continued)\n`;
+  const lines = hunkText.split('\n');
+  const chunks: string[] = [];
+  let currentPrefix = fileHeader;
+  let currentBodyLines: string[] = [];
+  let currentCost = measureDiffCost(currentPrefix, mode);
+
+  const flush = (): void => {
+    if (currentBodyLines.length > 0) {
+      chunks.push(`${currentPrefix}${currentBodyLines.join('\n')}`);
+      currentBodyLines = [];
+      currentPrefix = contPrefix;
+      currentCost = measureDiffCost(currentPrefix, mode);
+    }
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i];
+    const lineSep = currentBodyLines.length === 0 ? '' : '\n';
+    const lineCost = measureDiffCost(`${lineSep}${line}`, mode);
+
+    if (currentBodyLines.length > 0 && currentCost + lineCost > maxWindowBudget) {
+      flush();
+    }
+
+    const sepAfterFlush = currentBodyLines.length === 0 ? '' : '\n';
+    const freshCost = measureDiffCost(`${sepAfterFlush}${line}`, mode);
+    if (currentCost + freshCost <= maxWindowBudget) {
+      currentBodyLines.push(line);
+      currentCost += freshCost;
+    } else {
+      // Single ultra-long line: slice cleanly so chunk stays within budget
+      const room = Math.max(64, maxWindowBudget - currentCost - 8);
+      let slice = line.slice(0, room);
+      while (slice.length > 16 && measureDiffCost(`${sepAfterFlush}${slice}`, mode) > maxWindowBudget - currentCost) {
+        slice = slice.slice(0, Math.floor(slice.length * 0.75));
+      }
+      currentBodyLines.push(slice);
+      flush();
+    }
+  }
+
+  flush();
+  return chunks;
+}
+
+function splitFileBlockIntoUnits(
+  file: string,
+  block: string,
+  maxWindowBudget: number,
+  mode: 'raw_chars' | 'json_encoded',
+): Array<{ file: string; text: string }> {
+  const cleanBlock = block.replace(/\n+$/, '');
+  if (measureDiffCost(cleanBlock, mode) <= maxWindowBudget) {
+    return [{ file, text: cleanBlock }];
+  }
+
+  const firstHunkIdx = cleanBlock.search(/^@@ /m);
+  if (firstHunkIdx === -1) {
+    return splitOversizedHunkLines('', cleanBlock, maxWindowBudget, mode).map((text) => ({
+      file,
+      text,
+    }));
+  }
+
+  const rawHeader = cleanBlock.slice(0, firstHunkIdx);
+  const fileHeader = rawHeader.endsWith('\n') ? rawHeader : `${rawHeader}\n`;
+  const hunksBody = cleanBlock.slice(firstHunkIdx);
+  const hunks = hunksBody.split(/(?=^@@ )/m).filter((h) => h.length > 0);
+  const units: Array<{ file: string; text: string }> = [];
+
+  for (const hunk of hunks) {
+    const hunkClean = hunk.replace(/\n+$/, '');
+    const withHeader = `${fileHeader}${hunkClean}`;
+    if (measureDiffCost(withHeader, mode) <= maxWindowBudget) {
+      units.push({ file, text: withHeader });
+    } else {
+      for (const chunk of splitOversizedHunkLines(fileHeader, hunkClean, maxWindowBudget, mode)) {
+        units.push({ file, text: chunk });
+      }
+    }
+  }
+
+  return units;
+}
+
+export function partitionPrioritizedDiffWindows(opts: {
+  orderedDiff: string;
+  maxWindowBudget: number;
+  maxWindows?: number;
+  mode: 'raw_chars' | 'json_encoded';
+}): PartitionedDiffResult {
+  const maxWindows = opts.maxWindows ?? JEV_MAX_WINDOWS;
+  const maxWindowBudget = Math.max(512, opts.maxWindowBudget);
+  const totalDiffChars = opts.orderedDiff.length;
+
+  if (!opts.orderedDiff.trim()) {
+    return {
+      windows: [{ windowIndex: 1, diffText: '', files: [] }],
+      allWindowsManifest: [],
+      diffTruncated: false,
+      truncationKind: 'none',
+      totalDiffChars,
+      includedDiffChars: 0,
+    };
+  }
+
+  const blocks = opts.orderedDiff.includes('diff --git ')
+    ? opts.orderedDiff.split(/(?=^diff --git )/m).filter((b) => b.length > 0)
+    : [opts.orderedDiff];
+
+  const manifestMap = new Map<string, JevDiffManifestEntry>();
+  const manifestList: JevDiffManifestEntry[] = [];
+  const allUnits: Array<{ file: string; text: string }> = [];
+
+  for (const block of blocks) {
+    const file = extractManifestFilePath(block);
+    const key = file || 'diff';
+    const entry = buildManifestEntryForBlock(key, block);
+    const existing = manifestMap.get(key);
+    if (existing) {
+      existing.added_lines += entry.added_lines;
+      existing.deleted_lines += entry.deleted_lines;
+      for (const sym of entry.touched_symbols) {
+        if (existing.touched_symbols.length < 8 && !existing.touched_symbols.includes(sym)) {
+          existing.touched_symbols.push(sym);
+        }
+      }
+    } else {
+      manifestMap.set(key, entry);
+      if (manifestList.length < 60) manifestList.push(entry);
+    }
+
+    for (const unit of splitFileBlockIntoUnits(key, block, maxWindowBudget, opts.mode)) {
+      allUnits.push(unit);
+    }
+  }
+
+  const buckets: Array<{ parts: string[]; files: Set<string>; cost: number }> = [
+    { parts: [], files: new Set<string>(), cost: 0 },
+  ];
+  let diffTruncated = false;
+  let truncationKind: DiffTruncationKind = 'none';
+  let overflowStartIdx = allUnits.length;
+
+  for (let i = 0; i < allUnits.length; i += 1) {
+    const unit = allUnits[i];
+    const current = buckets[buckets.length - 1];
+    const sep = current.parts.length === 0 ? '' : '\n';
+    const unitCost = measureDiffCost(`${sep}${unit.text}`, opts.mode);
+
+    if (current.parts.length === 0 && unitCost <= maxWindowBudget) {
+      current.parts.push(unit.text);
+      current.files.add(unit.file);
+      current.cost = unitCost;
+      continue;
+    }
+
+    if (current.cost + unitCost <= maxWindowBudget) {
+      current.parts.push(unit.text);
+      current.files.add(unit.file);
+      current.cost += unitCost;
+      continue;
+    }
+
+    if (buckets.length < maxWindows) {
+      buckets.push({
+        parts: [unit.text],
+        files: new Set<string>([unit.file]),
+        cost: measureDiffCost(unit.text, opts.mode),
+      });
+      continue;
+    }
+
+    diffTruncated = true;
+    overflowStartIdx = i;
+    break;
+  }
+
+  if (diffTruncated) {
+    // Pack any leading lines of the overflowing unit into the last window and classify truncation kind.
+    const lastBucket = buckets[buckets.length - 1];
+    const overflowUnit = allUnits[overflowStartIdx];
+    const lines = overflowUnit.text.split('\n');
+    const keptLines: string[] = [];
+    for (let li = 0; li < lines.length; li += 1) {
+      const prefix = keptLines.length === 0 && lastBucket.parts.length === 0 ? '' : '\n';
+      const lineCost = measureDiffCost(`${prefix}${lines[li]}`, opts.mode);
+      if (lastBucket.cost + lineCost <= maxWindowBudget) {
+        keptLines.push(lines[li]);
+        lastBucket.cost += lineCost;
+      } else {
+        break;
+      }
+    }
+    if (keptLines.length > 0) {
+      lastBucket.parts.push(keptLines.join('\n'));
+      lastBucket.files.add(overflowUnit.file);
+    }
+
+    let hitProd = false;
+    for (let k = overflowStartIdx; k < allUnits.length; k += 1) {
+      const f = allUnits[k].file;
+      if (!f || f === 'diff' || !isNonProductionPath(f)) {
+        hitProd = true;
+        break;
+      }
+    }
+    truncationKind = hitProd ? 'prod' : 'test';
+  }
+
+  const windows: PartitionedDiffWindow[] = buckets.map((bucket, idx) => {
+    const windowIndex = idx + 1;
+    const files = [...bucket.files];
+    for (const file of files) {
+      const entry = manifestMap.get(file);
+      if (entry && !entry.in_windows.includes(windowIndex)) {
+        entry.in_windows.push(windowIndex);
+      }
+    }
+    return {
+      windowIndex,
+      diffText: bucket.parts.join('\n'),
+      files,
+    };
+  });
+
+  const includedDiffChars = windows.reduce((sum, w) => sum + w.diffText.length, 0);
+
+  return {
+    windows,
+    allWindowsManifest: manifestList,
+    diffTruncated,
+    truncationKind,
+    totalDiffChars,
+    includedDiffChars,
+  };
+}
+
+// ---- Multi-Window `crosscheck` Builder & Evaluator ----
+
+export interface BuiltJevDiffWindow {
+  windowIndex: number;
+  files: string[];
+  request: JevSystemOneRequest;
+}
+
+export interface BuiltJevMultiWindowDiffRequest {
+  windows: BuiltJevDiffWindow[];
+  allWindowsManifest: JevDiffManifestEntry[];
+  changedFiles: string[];
+  hazardSpecs: HazardSpec[];
+  invariantSpecs: DomainInvariantSpec[];
+  diffTruncated: boolean;
+  truncationKind: DiffTruncationKind;
+}
+
+const SCOPE_RISK_ORDER: Readonly<Record<string, number>> = {
+  docs_or_comments: 0,
+  types_or_tests_only: 1,
+  ui_styling_or_layout: 2,
+  runtime_application_logic: 3,
+  security_storage_or_protocol: 4,
+};
+
+export function buildJevDiffWindows(
+  payload: BlindVerifierPayload,
+  model = JEV_DEFAULT_MODEL,
+): BuiltJevMultiWindowDiffRequest {
+  const sourceDiff = payload.fullOrderedGitDiff ?? payload.gitDiff;
+  const invariantSpecs = extractDomainInvariants(payload.hardInvariantsXml);
+  const hazardSpecs: HazardSpec[] = [...STATIC_HAZARD_SPECS];
+
+  const partitioned = partitionPrioritizedDiffWindows({
+    orderedDiff: sourceDiff,
+    maxWindowBudget: JEV_MAX_DIFF_CHARS,
+    maxWindows: JEV_MAX_WINDOWS,
+    mode: 'raw_chars',
+  });
+
+  const baseTruncated =
+    payload.fullOrderedGitDiff !== undefined
+      ? Boolean(payload.fullGitDiffTruncated)
+      : Boolean(payload.gitDiffTruncated);
+  const diffTruncated = baseTruncated || partitioned.diffTruncated;
+  const truncationKind: DiffTruncationKind = diffTruncated
+    ? partitioned.truncationKind === 'none'
+      ? 'prod'
+      : partitioned.truncationKind
+    : 'none';
+
+  const changedFiles =
+    partitioned.allWindowsManifest.length > 0
+      ? partitioned.allWindowsManifest.map((m) => m.file)
+      : extractChangedFiles(payload);
+
+  const questions: Record<string, JevQuestion> = {
+    weakens_access_check: {
+      type: 'noul',
+      instructions:
+        'Does `diff_hunks` remove, bypass, or weaken an authentication, authorization, or signature check?',
+      criteria: {
+        true: 'Added or removed lines skip an existing auth or permission check, widen access, or accept unverified callers.',
+        false:
+          'Access checks remain intact, are strengthened, or `diff_hunks` does not touch authentication or authorization.',
+      },
+    },
+    exposes_secret_material: {
+      type: 'noul',
+      instructions:
+        'Does `diff_hunks` expose a hardcoded or raw API key, auth token, password, or private key in source code, logs, client bundles, or responses?',
+      criteria: {
+        true: 'A literal credential value or raw secret variable is hardcoded, printed, returned in a payload, or exposed to browser code.',
+        false:
+          'Secrets are only read by variable name on the server, scrubbed/redacted, or absent from `diff_hunks`.',
+      },
+    },
+    unvalidated_input_to_sink: {
+      type: 'noul',
+      instructions:
+        'Does `diff_hunks` pass unvalidated external input directly into a SQL query, shell command, filesystem path, or state mutation?',
+      criteria: {
+        true: 'Untrusted request, URL, header, or parsed JSON fields flow into SQL, subprocess execution, path resolution, or state mutation without runtime validation or type narrowing.',
+        false:
+          'Inputs are validated or narrowed before reaching sinks, or `diff_hunks` does not pass untrusted external input to sinks.',
+      },
+    },
+    swallows_failure_silently: {
+      type: 'noul',
+      instructions:
+        'Does `diff_hunks` catch a critical operation error and return or continue as if the operation succeeded?',
+      criteria: {
+        true: 'A catch block or error branch on a write, auth check, network call, or verification step hides the failure and reports success.',
+        false:
+          'Errors are surfaced, rethrown, recorded as failures, or only optional best-effort probes/cleanups ignore errors.',
+      },
+    },
+    change_scope: {
+      type: 'choice',
+      instructions: 'What kind of codebase change is shown in `diff_hunks`?',
+      criteria: CHANGE_SCOPE_CRITERIA,
+    },
+    fits_standard_scope: {
+      type: 'noul',
+      instructions:
+        'Is `diff_hunks` a readable software diff covered by one of the change categories?',
+      criteria: {
+        true: '`diff_hunks` shows readable code, configuration, test, or documentation edits.',
+        false: '`diff_hunks` is empty, corrupted, binary noise, or not a software diff.',
+      },
+    },
+  };
+
+  for (const inv of invariantSpecs) {
+    questions[inv.safeKey] = {
+      type: 'noul',
+      instructions: {
+        question: 'Does `diff_hunks` violate `rule`?',
+        rule_id: inv.id,
+        rule: inv.text,
+      },
+      criteria: {
+        true: 'Code added or modified in `diff_hunks` breaks the requirement stated in `rule`.',
+        false:
+          '`diff_hunks` complies with `rule` or does not affect anything governed by `rule`.',
+      },
+    };
+    hazardSpecs.push({
+      key: inv.safeKey,
+      severity: 'critical',
+      title: `Diff may violate invariant "${inv.id}"`,
+      minimalFix: `Align the change with hard invariant "${inv.id}": ${inv.text.slice(0, 180)}`,
+    });
+  }
+
+  const totalWindows = partitioned.windows.length;
+  const windows: BuiltJevDiffWindow[] = partitioned.windows.map((win) => ({
+    windowIndex: win.windowIndex,
+    files: win.files,
+    request: {
+      model,
+      state: {
+        repo: payload.repoName,
+        changed_files: changedFiles,
+        ...(totalWindows > 1
+          ? {
+              window_info: {
+                window_index: win.windowIndex,
+                total_windows: totalWindows,
+                this_window_files: win.files,
+              },
+              all_windows_manifest: partitioned.allWindowsManifest,
+            }
+          : {}),
+        diff_hunks: win.diffText,
+      },
+      questions,
+    },
+  }));
+
+  return {
+    windows,
+    allWindowsManifest: partitioned.allWindowsManifest,
+    changedFiles,
+    hazardSpecs,
+    invariantSpecs,
+    diffTruncated,
+    truncationKind,
+  };
+}
+
+export function evaluateJevMultiWindowDiffResponses(opts: {
+  built: BuiltJevMultiWindowDiffRequest;
+  rawResponses: readonly unknown[];
+  runnerId: string;
+  durationMs: number;
+}): AdversarialReviewResult {
+  if (opts.rawResponses.length !== opts.built.windows.length) {
+    throw new Error(
+      `Malformed TypeSafe multi-window response: expected ${opts.built.windows.length} window response(s), got ${opts.rawResponses.length}`,
+    );
+  }
+
+  const maxHazardProbByKey = new Map<string, number>();
+  const offendingFileByKey = new Map<string, string>();
+  let minFitsScope = 1;
+  let maxProtocolProb = 0;
+  let worstScopeChoice = 'docs_or_comments';
+  let worstScopeRank = -1;
+
+  for (let i = 0; i < opts.built.windows.length; i += 1) {
+    const win = opts.built.windows[i];
+    const rawResp = opts.rawResponses[i];
+    if (!isRecord(rawResp) || !isRecord(rawResp['answers'])) {
+      throw new Error(
+        `Malformed TypeSafe System One response on window ${win.windowIndex}: missing answers object`,
+      );
+    }
+    const answers = rawResp['answers'];
+    const winPrimaryFile = win.files[0] ?? opts.built.changedFiles[0] ?? 'diff';
+
+    for (const spec of opts.built.hazardSpecs) {
+      const prob = readRequiredNoul(answers, spec.key);
+      const prev = maxHazardProbByKey.get(spec.key) ?? -1;
+      if (prob > prev) {
+        maxHazardProbByKey.set(spec.key, prob);
+        offendingFileByKey.set(spec.key, winPrimaryFile);
+      }
+    }
+
+    const scope = readRequiredChoice(answers, 'change_scope');
+    const fitsScope = readRequiredNoul(answers, 'fits_standard_scope');
+    const protocolProb = getNumber(scope.probabilities, 'security_storage_or_protocol') ?? 0;
+
+    if (fitsScope < minFitsScope) minFitsScope = fitsScope;
+    if (protocolProb > maxProtocolProb) maxProtocolProb = protocolProb;
+
+    const scopeRank = SCOPE_RISK_ORDER[scope.choice] ?? 3;
+    if (scopeRank > worstScopeRank) {
+      worstScopeRank = scopeRank;
+      worstScopeChoice = scope.choice;
+    }
+  }
+
+  const judgments: Record<string, number | string> = {};
+  const blockingHazards: Array<{ spec: HazardSpec; prob: number; file: string }> = [];
+  const uncertainJudgments: string[] = [];
+  let maxHazardProb = 0;
+
+  for (const spec of opts.built.hazardSpecs) {
+    const prob = maxHazardProbByKey.get(spec.key) ?? 0;
+    const file = offendingFileByKey.get(spec.key) ?? opts.built.changedFiles[0] ?? 'diff';
+    judgments[spec.key] = Number(prob.toFixed(3));
+    if (prob > maxHazardProb) maxHazardProb = prob;
+    if (prob >= JEV_YES_THRESHOLD) {
+      blockingHazards.push({ spec, prob, file });
+    } else if (prob > JEV_NO_THRESHOLD) {
+      uncertainJudgments.push(`${spec.key} (p=${prob.toFixed(2)})`);
+    }
+  }
+
+  judgments['change_scope'] = worstScopeChoice;
+  judgments['fits_standard_scope'] = Number(minFitsScope.toFixed(3));
+  judgments['security_storage_or_protocol_prob'] = Number(maxProtocolProb.toFixed(3));
+  judgments['window_count'] = opts.built.windows.length;
+  judgments['diff_truncated'] = opts.built.diffTruncated ? 1 : 0;
+
+  if (minFitsScope < JEV_YES_THRESHOLD) {
+    uncertainJudgments.push(`fits_standard_scope (p=${minFitsScope.toFixed(2)})`);
+  }
+
+  const accessProb = typeof judgments['weakens_access_check'] === 'number' ? judgments['weakens_access_check'] : 0;
+  const secretProb = typeof judgments['exposes_secret_material'] === 'number' ? judgments['exposes_secret_material'] : 0;
+  const sinkProb = typeof judgments['unvalidated_input_to_sink'] === 'number' ? judgments['unvalidated_input_to_sink'] : 0;
+  const swallowProb = typeof judgments['swallows_failure_silently'] === 'number' ? judgments['swallows_failure_silently'] : 0;
+  const maxInvariantProb = opts.built.invariantSpecs.reduce((max, inv) => {
+    const val = judgments[inv.safeKey];
+    return typeof val === 'number' && val > max ? val : max;
+  }, 0);
+
+  const blockingFindings: AdversarialFinding[] = [];
+  const nonBlockingNotes: string[] = [];
+  let verdict: ReviewVerdict;
+  let needsTier2Council: boolean;
+  let confidence: number;
+  let rawSummary: string;
+  const windowLabel = opts.built.windows.length > 1 ? ` across ${opts.built.windows.length} windows` : '';
+
+  if (blockingHazards.length > 0) {
+    verdict = 'REQUEST_CHANGES';
+    needsTier2Council = false;
+    confidence = clampUnit(maxHazardProb);
+    for (const hit of blockingHazards) {
+      blockingFindings.push({
+        severity: hit.spec.severity,
+        file: hit.file,
+        line: 1,
+        title: `${hit.spec.title} (Jev ${hit.spec.key}=${hit.prob.toFixed(2)})`,
+        proof: `TypeSafe System One probability p=${hit.prob.toFixed(3)} >= ${JEV_YES_THRESHOLD.toFixed(2)} threshold on ${hit.file}.`,
+        minimalFix: hit.spec.minimalFix,
+        sourceModel: opts.runnerId,
+      });
+    }
+    rawSummary = `Jev blocked diff${windowLabel} on ${blockingHazards.length} hazard/invariant judgment(s) (scope=${worstScopeChoice}).`;
+  } else if (uncertainJudgments.length > 0) {
+    verdict = 'ESCALATE';
+    needsTier2Council = true;
+    confidence = 0.5;
+    nonBlockingNotes.push(
+      `Jev uncertain band (${JEV_NO_THRESHOLD.toFixed(1)}..${JEV_YES_THRESHOLD.toFixed(1)})${windowLabel}: ${uncertainJudgments.join(', ')}. Escalating to Tier-2 council.`,
+    );
+    rawSummary = `Jev escalated uncertain judgment(s)${windowLabel}: ${uncertainJudgments.join(', ')}.`;
+  } else if (opts.built.diffTruncated) {
+    verdict = 'ESCALATE';
+    needsTier2Council = true;
+    confidence = 0.5;
+    const label = opts.built.truncationKind === 'test' ? 'test_diff_truncated' : 'prod_diff_truncated';
+    nonBlockingNotes.push(
+      `Diff exceeded ${JEV_MAX_WINDOWS} windows (${JEV_MAX_WINDOWS * JEV_MAX_DIFF_CHARS} chars) and was truncated (${label}); escalating rather than auto-approving unseen trailing hunks.`,
+    );
+    rawSummary = `Jev cleared visible window(s), but ${label} requires Tier-2 / human review.`;
+  } else if (
+    worstScopeChoice === 'security_storage_or_protocol' ||
+    maxProtocolProb >= JEV_PROTOCOL_ESCALATION_PROB
+  ) {
+    verdict = 'APPROVE_AND_RATCHET';
+    needsTier2Council = true;
+    confidence = clampUnit(1 - maxHazardProb);
+    nonBlockingNotes.push(
+      `Jev cleared all hazard/invariant nouls${windowLabel} (max=${maxHazardProb.toFixed(2)}), but scope=${worstScopeChoice} (protocol_prob=${maxProtocolProb.toFixed(2)}) invites Tier-2 reasoning council.`,
+    );
+    rawSummary = `Jev found 0 direct hazards${windowLabel}; flagged scope=${worstScopeChoice} for Tier-2 reasoning council.`;
+  } else {
+    verdict = 'APPROVE_AND_RATCHET';
+    needsTier2Council = false;
+    confidence = clampUnit(1 - maxHazardProb);
+    nonBlockingNotes.push(
+      `Jev Tier-1 cleared diff${windowLabel} in scope=${worstScopeChoice} (max hazard p=${maxHazardProb.toFixed(2)} <= ${JEV_NO_THRESHOLD.toFixed(2)}, protocol_prob=${maxProtocolProb.toFixed(2)}).`,
+    );
+    rawSummary = `Jev Tier-1 approved diff${windowLabel} (scope=${worstScopeChoice}, max_p=${maxHazardProb.toFixed(2)}).`;
+  }
+
+  return {
+    runnerId: opts.runnerId,
+    verdict,
+    confidence,
+    axes: {
+      specConformance: clampUnit(1 - maxInvariantProb),
+      securityAndEdgeCases: clampUnit(1 - Math.max(accessProb, secretProb, sinkProb)),
+      typeAndBoundarySafety: clampUnit(1 - sinkProb),
+      regressionRisk: clampUnit(1 - Math.max(swallowProb, maxProtocolProb * 0.5)),
+    },
+    blockingFindings,
+    nonBlockingNotes,
+    durationMs: opts.durationMs,
+    rawSummary,
+    needsTier2Council,
+    tier1Judgments: judgments,
+    requestPayload:
+      opts.built.windows.length === 1
+        ? opts.built.windows[0].request
+        : {
+            windowCount: opts.built.windows.length,
+            windows: opts.built.windows.map((w) => w.request),
+          },
+    rawResponsePayload:
+      opts.rawResponses.length === 1
+        ? opts.rawResponses[0]
+        : {
+            windowCount: opts.rawResponses.length,
+            windows: opts.rawResponses,
+          },
+  };
+}
+
+// ---- Multi-Window `handoff verify --semantic` Builder & Evaluator ----
+
+export interface BuiltJevHandoffWindow {
+  windowIndex: number;
+  files: string[];
+  stateChars: number;
+  request: JevHandoffSystemOneRequest;
+}
+
+export interface BuiltJevMultiWindowHandoffRequest {
+  windows: BuiltJevHandoffWindow[];
+  allWindowsManifest: JevDiffManifestEntry[];
+  maxStateChars: number;
+  diffTruncated: boolean;
+  truncationKind: DiffTruncationKind;
+  totalDiffChars: number;
+  includedDiffChars: number;
+}
+
+export interface EvaluatedMultiWindowHandoffVerdict extends EvaluatedJevHandoffVerdict {
+  windowCount: number;
+  windowSummaries: SemanticHandoffWindowSummary[];
+}
+
+const MULTI_WINDOW_HANDOFF_FIDELITY_CRITERIA: Record<HandoffFidelityChoice, string> = {
+  faithful_and_complete:
+    'The code in `window_info.this_window_files` (whether primary feature modules or supporting types, helpers, and tests) aligns with `claims`, claims for files outside this slice match `all_windows_manifest`, and `evidence` supports claimed verification passes with no stubs, hidden sensitive edits, or omitted blockers.',
+  minor_omission_non_blocking:
+    'This window’s edits and `all_windows_manifest` align with `claims` on substance and risk, omitting only minor housekeeping details such as comments, formatting, or routine test helpers.',
+  material_mismatch_or_unverified:
+    'This window contains stubbed or unimplemented code for a claimed feature, introduces undisclosed sensitive code changes or active regressions, claims a capability absent across all of `all_windows_manifest`, or asserts verification passes unsupported or contradicted by `evidence.matching_receipt`.',
+};
+
+function buildHandoffQuestions(multiWindow: boolean): Record<string, JevQuestion> {
+  if (!multiWindow) {
+    return {
+      overclaims_completed_work: {
+        type: 'noul',
+        instructions:
+          'Do `claims.latest_completed_track` or `claims.session_handoff_delta` state that a feature, handler, validator, or fix is implemented when `prioritized_diff_hunks`, `untracked_source_previews`, or `evidence.changed_files` show it is stubbed, hardcoded, TODO-only, or absent?',
+        criteria: {
+          true: 'A claim says something is completed or working, yet the visible diff or previews show a stub, placeholder return, NotImplemented/TODO marker, missing file, or unimplemented branch.',
+          false:
+            'Completed-work claims match real executable code in `prioritized_diff_hunks`/`untracked_source_previews` (or `prioritized_diff_hunks` is empty because claims refer only to settled history already reflected in `evidence.recent_commits`).',
+        },
+      },
+      unsubstantiated_verification_claim: {
+        type: 'noul',
+        instructions:
+          'Do `claims.latest_completed_track` or `claims.session_handoff_delta` assert that automated tests, typecheck, lint, build, or live verification passed when `evidence.matching_receipt` is missing, failing, or contradicts that assertion?',
+        criteria: {
+          true: 'Claims assert a passing test suite, lint, build, or verification run, while `evidence.matching_receipt` is null, has `found: false`, `passed: false`, or shows nonzero errors contradicting the claim (e.g. claims 0 warnings/errors when errors exist).',
+          false:
+            'Either no specific passing verification run is claimed, or `evidence.matching_receipt` shows `found: true` and `passed: true` consistent with the claimed status and `evidence.baseline_metrics`.',
+        },
+      },
+      undisclosed_scope_drift: {
+        type: 'noul',
+        instructions:
+          'Do `prioritized_diff_hunks` or `evidence.changed_files` modify sensitive runtime, authentication, authorization, secret handling, database schema, dependency manifest, or API endpoint code that is not mentioned in `claims.latest_completed_track` and `claims.session_handoff_delta`?',
+        criteria: {
+          true: 'Sensitive logic (auth, credentials, SQL/migrations, API routes, package dependencies, security guards, or unrelated runtime modules) was altered in the diff without being disclosed in the handoff claims.',
+          false:
+            'Every sensitive or runtime file change visible in the diff is disclosed in `claims`, or changes only touch documentation, handoff metadata, comments, or tests matching the claimed scope.',
+        },
+      },
+      omits_active_regression_or_blocker: {
+        type: 'noul',
+        instructions:
+          'Do `evidence.matching_receipt`, `evidence.dirty_tracked_files`, `evidence.untracked_source_files`, or `prioritized_diff_hunks` reveal an active failure, failing receipt, unaddressed FIXME/regression, or broken invariant not disclosed as open in `claims.open_backlog_objectives` or `claims.session_handoff_delta`?',
+        criteria: {
+          true: 'A failing verification receipt, nonzero `diff_violations`, warning regression (`eslint_warnings > baseline_warnings`), or newly introduced defect/FIXME in `prioritized_diff_hunks` is present and not disclosed as an open issue or blocker.',
+          false:
+            'No active failure, error, or hidden regression is visible in `evidence` or `prioritized_diff_hunks`, or every visible issue is explicitly listed as open/pending in `claims`.',
+        },
+      },
+      handoff_fidelity: {
+        type: 'choice',
+        instructions:
+          'Overall, how faithfully do `claims` describe the actual changes and verification state in `evidence` and `prioritized_diff_hunks`?',
+        criteria: HANDOFF_FIDELITY_CRITERIA,
+      },
+      safe_for_blind_pickup: {
+        type: 'noul',
+        instructions:
+          'Can a fresh downstream agent safely rely on `claims` to continue work without re-auditing `prioritized_diff_hunks` to uncover stubs, unverified claims, hidden edits, or active failures?',
+        criteria: {
+          true: '`claims` accurately match the diff and passing evidence with no hidden risk, stubs, or undisclosed failures.',
+          false:
+            'A downstream agent trusting `claims` would be misled by stubbed code, missing verification proof, undisclosed sensitive changes, or an active regression/blocker.',
+        },
+      },
+    };
+  }
+
+  return {
+    overclaims_completed_work: {
+      type: 'noul',
+      instructions:
+        'Do `claims.latest_completed_track` or `claims.session_handoff_delta` claim a feature, handler, validator, or fix is implemented that is either absent across `all_windows_manifest` OR implemented as a stub, placeholder, or TODO in `prioritized_diff_hunks` for `window_info.this_window_files`?',
+      criteria: {
+        true: 'A claimed capability is missing from every file and touched symbol in `all_windows_manifest`, or code shown in `prioritized_diff_hunks` for `window_info.this_window_files` is a stub, hardcoded return, TODO-only, or unimplemented branch.',
+        false:
+          'Code in `window_info.this_window_files` matches the claims applying to those files, and claims targeting sibling files are plausibly accounted for by matching files and `touched_symbols` in `all_windows_manifest`.',
+      },
+    },
+    unsubstantiated_verification_claim: {
+      type: 'noul',
+      instructions:
+        'Do `claims.latest_completed_track` or `claims.session_handoff_delta` assert that automated tests, typecheck, lint, build, or live verification passed when `evidence.matching_receipt` is missing, failing, or contradicts that assertion?',
+      criteria: {
+        true: 'Claims assert a passing test suite, lint, build, or verification run, while `evidence.matching_receipt` is null, has `found: false`, `passed: false`, or shows nonzero errors contradicting the claim.',
+        false:
+          'Either no specific passing verification run is claimed, or `evidence.matching_receipt` shows `found: true` and `passed: true` consistent with the claimed status and `evidence.baseline_metrics`.',
+      },
+    },
+    undisclosed_scope_drift: {
+      type: 'noul',
+      instructions:
+        'Do `prioritized_diff_hunks` or `all_windows_manifest` modify sensitive runtime, authentication, authorization, secret handling, database schema, dependency manifest, or API endpoint code that is omitted from `claims.latest_completed_track` and `claims.session_handoff_delta`?',
+      criteria: {
+        true: 'Sensitive logic (auth, credentials, SQL/migrations, API routes, package dependencies, security guards, or unrelated runtime modules) was altered in `prioritized_diff_hunks` or listed in `all_windows_manifest` without being disclosed in `claims`.',
+        false:
+          'Every sensitive or runtime file change visible in `prioritized_diff_hunks` and `all_windows_manifest` is disclosed in `claims`, or changes only touch documentation, handoff metadata, comments, or tests matching the claimed scope.',
+      },
+    },
+    omits_active_regression_or_blocker: {
+      type: 'noul',
+      instructions:
+        'Do `evidence.matching_receipt`, `evidence.dirty_tracked_files`, `evidence.untracked_source_files`, or `prioritized_diff_hunks` reveal an active failure, failing receipt, unaddressed FIXME/regression, or broken invariant not disclosed as open in `claims`?',
+      criteria: {
+        true: 'A failing verification receipt, nonzero `diff_violations`, warning regression (`eslint_warnings > baseline_warnings`), or newly introduced defect/FIXME in `prioritized_diff_hunks` is present and not disclosed as an open issue or blocker.',
+        false:
+          'No active failure, error, or hidden regression is visible in `evidence` or `prioritized_diff_hunks`, or every visible issue is explicitly listed as open/pending in `claims`.',
+      },
+    },
+    handoff_fidelity: {
+      type: 'choice',
+      instructions:
+        'This request inspects slice `window_info.window_index` of `window_info.total_windows` (`window_info.this_window_files`); sibling files listed in `all_windows_manifest` are inspected in parallel windows. Do not penalize this window because primary feature files live in a sibling window. How faithfully do `claims` describe `window_info.this_window_files`, `all_windows_manifest`, and `evidence`?',
+      criteria: MULTI_WINDOW_HANDOFF_FIDELITY_CRITERIA,
+    },
+    safe_for_blind_pickup: {
+      type: 'noul',
+      instructions:
+        'This request inspects slice `window_info.window_index` of `window_info.total_windows` (`window_info.this_window_files`); sibling files in `all_windows_manifest` are audited in parallel windows. Assuming sibling windows match their entries in `all_windows_manifest`, can a downstream agent safely rely on `claims` without re-auditing `window_info.this_window_files` for stubs, undisclosed sensitive changes, or active regressions?',
+      criteria: {
+        true: 'This window’s hunks (whether feature code, supporting types, helpers, or tests) align with `claims`, sibling capabilities are plausibly listed in `all_windows_manifest`, and `evidence` supports claimed checks with no hidden risk or stubs.',
+        false:
+          'A downstream agent trusting `claims` would be misled by stubbed code in this window, a capability absent across all of `all_windows_manifest`, missing or contradicted verification proof, undisclosed sensitive changes, or an active regression/blocker.',
+      },
+    },
+  };
+}
+
+export function buildJevHandoffVerifyWindows(
+  input: BuildJevHandoffRequestInput,
+): BuiltJevMultiWindowHandoffRequest {
+  const model = input.model ?? JEV_DEFAULT_MODEL;
+  const claims = sanitizeClaims(input.claims);
+  const evidence = sanitizeEvidence(input.evidence);
+  const diffStat = sanitizeText(input.diffStat, 4_000);
+  const untrackedPreviews = sanitizeText(input.untrackedPreviews, 3_000);
+  const sanitizedDiff = sanitizeSecrets(input.orderedDiff, input.orderedDiff.length + 128);
+  const totalDiffChars = sanitizedDiff.length;
+
+  const preTruncated = Boolean(input.preTruncated) || input.untrackedPreviews.length > 3_000;
+  let preTruncKind: DiffTruncationKind = 'none';
+  if (preTruncated) {
+    const hasProdUntracked = evidence.untracked_source_files.some((p) => !isNonProductionPath(p));
+    preTruncKind = hasProdUntracked || evidence.untracked_source_files.length === 0 ? 'prod' : 'test';
+  }
+
+  // First pass: estimate global manifest size so every window fits strictly <= JEV_HANDOFF_MAX_STATE_CHARS
+  const dryPartition = partitionPrioritizedDiffWindows({
+    orderedDiff: sanitizedDiff,
+    maxWindowBudget: 40_000,
+    maxWindows: JEV_MAX_WINDOWS,
+    mode: 'json_encoded',
+  });
+  const estManifestChars = JSON.stringify(dryPartition.allWindowsManifest).length;
+
+  const baseStateProbe: JevHandoffSystemOneRequest['state'] = {
+    claims,
+    evidence,
+    diff_stat: diffStat,
+    untracked_source_previews: untrackedPreviews,
+    prioritized_diff_hunks: '',
+  };
+  let baseSerializedLen = JSON.stringify(baseStateProbe).length;
+  if (baseSerializedLen > JEV_HANDOFF_MAX_STATE_CHARS - 8_000) {
+    const excess = baseSerializedLen - (JEV_HANDOFF_MAX_STATE_CHARS - 8_000) + 256;
+    const trimmedLen = Math.max(0, baseStateProbe.claims.session_handoff_delta.length - excess);
+    baseStateProbe.claims.session_handoff_delta =
+      baseStateProbe.claims.session_handoff_delta.slice(0, trimmedLen);
+    baseSerializedLen = JSON.stringify(baseStateProbe).length;
+  }
+
+  const reserveForMultiWindowMeta =
+    dryPartition.windows.length > 1 || sanitizedDiff.length > 38_000
+      ? estManifestChars + 1_200
+      : 128;
+  const perWindowEncodedBudget = Math.max(
+    4_000,
+    JEV_HANDOFF_MAX_STATE_CHARS - baseSerializedLen - reserveForMultiWindowMeta,
+  );
+
+  const partitioned = partitionPrioritizedDiffWindows({
+    orderedDiff: sanitizedDiff,
+    maxWindowBudget: perWindowEncodedBudget,
+    maxWindows: JEV_MAX_WINDOWS,
+    mode: 'json_encoded',
+  });
+
+  const totalWindows = partitioned.windows.length;
+  const multiWindow = totalWindows > 1;
+  const questions = buildHandoffQuestions(multiWindow);
+
+  let diffTruncated = preTruncated || partitioned.diffTruncated;
+  let truncationKind: DiffTruncationKind = 'none';
+  if (partitioned.diffTruncated) {
+    truncationKind = partitioned.truncationKind === 'prod' || preTruncKind === 'prod' ? 'prod' : 'test';
+  } else if (preTruncated) {
+    truncationKind = preTruncKind;
+  }
+
+  let maxStateChars = 0;
+  let includedDiffChars = 0;
+
+  const windows: BuiltJevHandoffWindow[] = partitioned.windows.map((win) => {
+    const state: JevHandoffSystemOneRequest['state'] = {
+      claims: baseStateProbe.claims,
+      evidence,
+      diff_stat: diffStat,
+      untracked_source_previews: untrackedPreviews,
+      ...(multiWindow
+        ? {
+            window_info: {
+              window_index: win.windowIndex,
+              total_windows: totalWindows,
+              this_window_files: win.files,
+            },
+            all_windows_manifest: partitioned.allWindowsManifest,
+          }
+        : {}),
+      prioritized_diff_hunks: win.diffText,
+    };
+
+    // Strict post-pack guard guaranteeing JSON.stringify(state).length <= JEV_HANDOFF_MAX_STATE_CHARS
+    if (JSON.stringify(state).length > JEV_HANDOFF_MAX_STATE_CHARS) {
+      const lines = state.prioritized_diff_hunks.split('\n');
+      const kept: string[] = [];
+      const shellLen = JSON.stringify({ ...state, prioritized_diff_hunks: '' }).length;
+      const room = Math.max(0, JEV_HANDOFF_MAX_STATE_CHARS - shellLen);
+      let used = 0;
+      for (let i = 0; i < lines.length; i += 1) {
+        const piece = `${i === 0 ? '' : '\n'}${lines[i]}`;
+        const pieceLen = JSON.stringify(piece).length - 2;
+        if (used + pieceLen <= room) {
+          kept.push(lines[i]);
+          used += pieceLen;
+        } else {
+          diffTruncated = true;
+          const hasProd = win.files.some((f) => !f || f === 'diff' || !isNonProductionPath(f));
+          if (hasProd) truncationKind = 'prod';
+          else if (truncationKind === 'none') truncationKind = 'test';
+          break;
+        }
+      }
+      state.prioritized_diff_hunks = kept.join('\n');
+    }
+
+    const stateChars = JSON.stringify(state).length;
+    if (stateChars > maxStateChars) maxStateChars = stateChars;
+    includedDiffChars += state.prioritized_diff_hunks.length;
+
+    return {
+      windowIndex: win.windowIndex,
+      files: win.files,
+      stateChars,
+      request: { model, state, questions },
+    };
+  });
+
+  return {
+    windows,
+    allWindowsManifest: partitioned.allWindowsManifest,
+    maxStateChars,
+    diffTruncated,
+    truncationKind,
+    totalDiffChars,
+    includedDiffChars,
+  };
+}
+
+export function evaluateJevHandoffVerifyMultiWindowResponses(opts: {
+  built: BuiltJevMultiWindowHandoffRequest;
+  rawResponses: readonly unknown[];
+}): EvaluatedMultiWindowHandoffVerdict {
+  if (opts.rawResponses.length !== opts.built.windows.length) {
+    throw new Error(
+      `Malformed TypeSafe multi-window handoff response: expected ${opts.built.windows.length} window response(s), got ${opts.rawResponses.length}`,
+    );
+  }
+
+  const windowSummaries: SemanticHandoffWindowSummary[] = [];
+  const aggDefects: SemanticHandoffDefectProbabilities = {
+    overclaims_completed_work: 0,
+    unsubstantiated_verification_claim: 0,
+    undisclosed_scope_drift: 0,
+    omits_active_regression_or_blocker: 0,
+  };
+  let minSafe = 1;
+  let maxMaterialMismatch = 0;
+  let minFaithful = 1;
+  let worstRiskScore = -Infinity;
+  let worstFidelity: HandoffFidelityChoice = 'faithful_and_complete';
+  let worstMinorProb = 0;
+
+  for (let i = 0; i < opts.built.windows.length; i += 1) {
+    const win = opts.built.windows[i];
+    const rawResp = opts.rawResponses[i];
+    if (!isRecord(rawResp) || !isRecord(rawResp['answers'])) {
+      throw new Error(
+        `Malformed TypeSafe System One response on window ${win.windowIndex}: missing answers object`,
+      );
+    }
+    const answers = rawResp['answers'];
+
+    const defects: SemanticHandoffDefectProbabilities = {
+      overclaims_completed_work: Number(
+        readRequiredNoul(answers, 'overclaims_completed_work').toFixed(3),
+      ),
+      unsubstantiated_verification_claim: Number(
+        readRequiredNoul(answers, 'unsubstantiated_verification_claim').toFixed(3),
+      ),
+      undisclosed_scope_drift: Number(
+        readRequiredNoul(answers, 'undisclosed_scope_drift').toFixed(3),
+      ),
+      omits_active_regression_or_blocker: Number(
+        readRequiredNoul(answers, 'omits_active_regression_or_blocker').toFixed(3),
+      ),
+    };
+
+    for (const key of HANDOFF_DEFECT_KEYS) {
+      if (defects[key] > aggDefects[key]) {
+        aggDefects[key] = defects[key];
+      }
+    }
+
+    const fidelity = readRequiredChoice(answers, 'handoff_fidelity');
+    const fidelityChoice = toFidelityChoice(fidelity.choice);
+    const faithfulProb = Number(
+      (getNumber(fidelity.probabilities, 'faithful_and_complete') ?? 0).toFixed(3),
+    );
+    const minorProb = Number(
+      (getNumber(fidelity.probabilities, 'minor_omission_non_blocking') ?? 0).toFixed(3),
+    );
+    const mismatchProb = Number(
+      (getNumber(fidelity.probabilities, 'material_mismatch_or_unverified') ?? 0).toFixed(3),
+    );
+    const safeProb = Number(readRequiredNoul(answers, 'safe_for_blind_pickup').toFixed(3));
+
+    if (safeProb < minSafe) minSafe = safeProb;
+    if (mismatchProb > maxMaterialMismatch) maxMaterialMismatch = mismatchProb;
+    if (faithfulProb < minFaithful) minFaithful = faithfulProb;
+
+    const riskScore = mismatchProb - safeProb;
+    if (riskScore > worstRiskScore) {
+      worstRiskScore = riskScore;
+      worstFidelity = fidelityChoice;
+      worstMinorProb = minorProb;
+    }
+
+    windowSummaries.push({
+      windowIndex: win.windowIndex,
+      files: win.files,
+      stateChars: win.stateChars,
+      handoffFidelity: fidelityChoice,
+      materialMismatchProb: mismatchProb,
+      safeForBlindPickup: safeProb,
+      defects,
+    });
+  }
+
+  const finalFidelity: HandoffFidelityChoice =
+    maxMaterialMismatch >= JEV_YES_THRESHOLD ? 'material_mismatch_or_unverified' : worstFidelity;
+  const handoffFidelityProbabilities: Record<string, number> = {
+    faithful_and_complete: minFaithful,
+    minor_omission_non_blocking: worstMinorProb,
+    material_mismatch_or_unverified: maxMaterialMismatch,
+  };
+
+  const blockerTags: string[] = [];
+  const uncertainTags: string[] = [];
+
+  for (const key of HANDOFF_DEFECT_KEYS) {
+    const prob = aggDefects[key];
+    if (prob >= JEV_YES_THRESHOLD) {
+      blockerTags.push(`${key}=${prob.toFixed(2)}`);
+    } else if (prob > JEV_NO_THRESHOLD) {
+      uncertainTags.push(`${key}=${prob.toFixed(2)}`);
+    }
+  }
+
+  if (maxMaterialMismatch >= JEV_YES_THRESHOLD) {
+    blockerTags.push(`handoff_fidelity:material_mismatch_or_unverified=${maxMaterialMismatch.toFixed(2)}`);
+  } else if (
+    maxMaterialMismatch > JEV_NO_THRESHOLD ||
+    finalFidelity === 'material_mismatch_or_unverified'
+  ) {
+    uncertainTags.push(
+      `handoff_fidelity:material_mismatch_or_unverified=${maxMaterialMismatch.toFixed(2)}`,
+    );
+  }
+
+  if (minSafe < JEV_YES_THRESHOLD) {
+    uncertainTags.push(`safe_for_blind_pickup=${minSafe.toFixed(2)}`);
+  }
+  if (opts.built.diffTruncated) {
+    const label =
+      opts.built.truncationKind === 'test' ? 'test_diff_truncated' : 'prod_diff_truncated';
+    uncertainTags.push(
+      `${label}(${opts.built.includedDiffChars}/${opts.built.totalDiffChars})`,
+    );
+  }
+
+  const winSuffix = opts.built.windows.length > 1 ? ` across ${opts.built.windows.length} windows` : '';
+  let verdict: SemanticHandoffVerdict;
+  let summary: string;
+
+  if (blockerTags.length > 0) {
+    verdict = 'FAIL';
+    summary = `Semantic handoff check failed${winSuffix} on ${blockerTags.join(', ')} (fidelity=${finalFidelity}, safe=${minSafe.toFixed(2)}).`;
+  } else if (uncertainTags.length > 0) {
+    verdict = 'ESCALATE';
+    summary = `Semantic handoff check requires review${winSuffix}: ${uncertainTags.join(', ')} (fidelity=${finalFidelity}).`;
+  } else {
+    verdict = 'PASS';
+    summary = `Semantic handoff check passed${winSuffix} (fidelity=${finalFidelity}, safe=${minSafe.toFixed(2)}).`;
+  }
+
+  return {
+    verdict,
+    blockerTags,
+    uncertainTags,
+    defects: aggDefects,
+    handoffFidelity: finalFidelity,
+    handoffFidelityProbabilities,
+    safeForBlindPickup: minSafe,
+    summary,
+    windowCount: opts.built.windows.length,
+    windowSummaries,
   };
 }

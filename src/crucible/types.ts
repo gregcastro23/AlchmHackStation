@@ -363,6 +363,24 @@ export interface SemanticHandoffDefectProbabilities {
   omits_active_regression_or_blocker: number;
 }
 
+export interface JevDiffManifestEntry {
+  file: string;
+  in_windows: number[];
+  added_lines: number;
+  deleted_lines: number;
+  touched_symbols: string[];
+}
+
+export interface SemanticHandoffWindowSummary {
+  windowIndex: number;
+  files: string[];
+  stateChars: number;
+  handoffFidelity: HandoffFidelityChoice;
+  materialMismatchProb: number;
+  safeForBlindPickup: number;
+  defects: SemanticHandoffDefectProbabilities;
+}
+
 export interface SemanticHandoffAuditArtifact {
   verdict: SemanticHandoffVerdict;
   model: string;
@@ -371,6 +389,8 @@ export interface SemanticHandoffAuditArtifact {
   diffScope: string;
   diffTruncated: boolean;
   stateChars: number;
+  windowCount?: number;
+  windowSummaries?: SemanticHandoffWindowSummary[];
   blockerTags: string[];
   uncertainTags: string[];
   defects: SemanticHandoffDefectProbabilities | null;
@@ -514,6 +534,8 @@ export interface BlindVerifierPayload {
   baseCommit: string;
   gitDiff: string;
   gitDiffTruncated?: boolean;
+  fullOrderedGitDiff?: string;
+  fullGitDiffTruncated?: boolean;
   touchedFilesContext: Array<{ file: string; snippet: string }>;
   hardInvariantsXml: string;
   rawGateOutputs: Array<{ gate: string; exitCode: number; stdout: string; stderr: string }>;
